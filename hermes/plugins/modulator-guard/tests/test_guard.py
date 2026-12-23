@@ -98,22 +98,46 @@ SPEC = """# Demo
 npm test
 """
 
+# medium/hard arming threshold: 4000+ chars AND 5+ REQs (review fix).
+# SPEC_PAD pads the demo spec past 4000 chars with clause text so the
+# read-based arming path (and auto-detect) fires like a real spec.
+SPEC_PAD = ("The requirement governs boundary behavior and fault recovery for "
+            "the affected module, including malformed input handling. ") * 40
+BIG_SPEC = SPEC.replace("### REQ-1: a", "### REQ-1: a\n" + SPEC_PAD)
+
+
+def _matrix_rows(n=5):
+    return [{"id": f"REQ-{i+1}", "clause": f"clause number {i+1} behavior here",
+             "edge_or_fault_cases": ["off-by-one boundary"],
+             "verification_command": "npm test"} for i in range(n)]
+
+
+def _self_review():
+    return {"baseline_tests_intact": True, "no_untested_clauses": True,
+            "boundary_and_fault_paths_checked": True}
+
 
 def test_matrix_gate_blocks_first_edit_until_filed():
     reset()
-    # reading the spec marks the session
+    # reading a MEDIUM/HARD spec (>=4000 chars, 5+ REQs) marks the session
     mg.pre_tool_call(tool_name="read_file",
-                     args={"path": "spec.md", "content": SPEC}, **sess())
+                     args={"path": "spec.md", "content": BIG_SPEC}, **sess())
     r = mg.pre_tool_call(tool_name="patch",
                          args={"path": "src/util.mjs", "old_string": "a", "new_string": "b"},
                          **sess())
     assert r and r["action"] == "block", r
     assert "junior-protocol" in r["message"]
-    # filing a valid matrix lifts the gate
-    out = mg._matrix_tool(args={"requirements": [
-        {"id": "REQ-1", "clause": "clamps at both bounds",
-         "edge_or_fault_cases": ["off-by-one"], "verification_command": "npm test"},
-    ]}, **sess())
+    # a small spec.md stub must NOT arm (4000-char threshold, review fix)
+    reset()
+    mg.pre_tool_call(tool_name="read_file",
+                     args={"path": "spec.md", "content": SPEC}, **sess())
+    assert mg.pre_tool_call(tool_name="patch",
+                            args={"path": "src/util.mjs", "old_string": "a", "new_string": "b"},
+                            **sess()) is None
+    # filing a valid matrix (upstream validation: 3-8 rows, unique ids) lifts it
+    mg.pre_tool_call(tool_name="read_file",
+                     args={"path": "spec.md", "content": BIG_SPEC}, **sess())
+    out = mg._matrix_tool(args={"requirements": _matrix_rows()}, **sess())
     assert '"ok": true' in out, out
     assert mg.pre_tool_call(tool_name="patch",
                             args={"path": "src/util.mjs", "old_string": "a", "new_string": "b"},
@@ -126,14 +150,32 @@ def test_matrix_rejects_incomplete_rows():
         {"id": "REQ-1", "clause": "short", "edge_or_fault_cases": []},
     ]}, **sess())
     assert '"ok": false' in out, out
+    # duplicate ids rejected (upstream validateRequirementsTestMatrix)
+    out = mg._matrix_tool(args={"requirements": [
+        {"id": "REQ-1", "clause": "clause text here ok",
+         "edge_or_fault_cases": ["x"], "verification_command": "npm test"},
+        {"id": "REQ-1", "clause": "clause text here ok",
+         "edge_or_fault_cases": ["x"], "verification_command": "npm test"},
+        {"id": "REQ-2", "clause": "clause text here ok",
+         "edge_or_fault_cases": ["x"], "verification_command": "npm test"},
+    ]}, **sess())
+    assert '"ok": false' in out and "duplicate" in out, out
+    # traversal planned_test_file rejected
+    out = mg._matrix_tool(args={"requirements": _matrix_rows(3)[:2] + [
+        {"id": "REQ-3", "clause": "clause text here ok",
+         "edge_or_fault_cases": ["x"], "planned_test_file": "../etc/passwd"},
+    ]}, **sess())
+    assert '"ok": false' in out, out
 
 
 def test_certify_rejects_unpassed():
     reset()
+    out = mg._matrix_tool(args={"requirements": _matrix_rows()}, **sess())
+    assert '"ok": true' in out, out
     out = mg._certify_tool(args={"verified_requirements": [
-        {"req_id": "REQ-1", "status": "verified", "last_run_passed": False,
-         "last_run_command": "npm test"},
-    ]}, **sess())
+        {"req_id": f"REQ-{i+1}", "status": "verified", "last_run_passed": False,
+         "last_run_command": "npm test"} for i in range(5)
+    ], "self_review": _self_review()}, **sess())
     assert '"ok": false' in out, out
 
 
@@ -191,32 +233,62 @@ def _observe_run(command, passed):
                       status="ok" if passed else "error", **sess())
 
 
+def _file_matrix(n=5):
+    out = mg._matrix_tool(args={"requirements": _matrix_rows(n)}, **sess())
+    assert '"ok": true' in out, out
+
+
+def _verified(n=5, cmd="npm test"):
+    return [{"req_id": f"REQ-{i+1}", "status": "verified", "last_run_passed": True,
+             "last_run_command": cmd} for i in range(n)]
+
+
 def test_certify_rejects_unobserved_pass_claim():
     reset()
-    out = mg._certify_tool(args={"verified_requirements": [
-        {"req_id": "REQ-1", "status": "verified", "last_run_passed": True,
-         "last_run_command": "npm test"},
-    ]}, **sess())
+    _file_matrix()
+    out = mg._certify_tool(args={"verified_requirements": _verified(),
+                                 "self_review": _self_review()}, **sess())
     assert '"ok": false' in out and "not backed" in out, out
+    # error must NOT advertise bypass (review fix)
+    assert "bypass" not in out.lower(), out
 
 
 def test_certify_accepts_observed_pass():
     reset()
+    _file_matrix()
     _observe_run("npm test", True)
-    out = mg._certify_tool(args={"verified_requirements": [
-        {"req_id": "REQ-1", "status": "verified", "last_run_passed": True,
-         "last_run_command": "npm test"},
-    ]}, **sess())
+    out = mg._certify_tool(args={"verified_requirements": _verified(),
+                                 "self_review": _self_review()}, **sess())
     assert '"ok": true' in out, out
 
 
 def test_certify_rejects_claim_when_run_failed():
     reset()
+    _file_matrix()
     _observe_run("npm test", False)
-    out = mg._certify_tool(args={"verified_requirements": [
-        {"req_id": "REQ-1", "status": "verified", "last_run_passed": True,
-         "last_run_command": "npm test"},
-    ]}, **sess())
+    out = mg._certify_tool(args={"verified_requirements": _verified(),
+                                 "self_review": _self_review()}, **sess())
+    assert '"ok": false' in out, out
+
+
+def test_certify_requires_matrix_coverage_and_self_review():
+    reset()
+    out = mg._certify_tool(args={"verified_requirements": _verified(),
+                                 "self_review": _self_review()}, **sess())
+    assert '"ok": false' in out and "matrix" in out.lower(), out
+    _file_matrix()
+    _observe_run("npm test", True)
+    # missing REQ-5 in certification -> coverage error
+    out = mg._certify_tool(args={"verified_requirements": _verified(4),
+                                 "self_review": _self_review()}, **sess())
+    assert '"ok": false' in out and "REQ-5" in out, out
+    # missing self_review flags -> rejected
+    out = mg._certify_tool(args={"verified_requirements": _verified(),
+                                 "self_review": {}}, **sess())
+    assert '"ok": false' in out and "self_review" in out, out
+    # exact-match: claiming "npm" must not match observed "npm test"
+    out = mg._certify_tool(args={"verified_requirements": _verified(cmd="npm"),
+                                 "self_review": _self_review()}, **sess())
     assert '"ok": false' in out, out
 
 
@@ -257,7 +329,7 @@ def test_truncate_detects_unclosed_brace_and_py_syntax():
 
 def test_auto_detect_spec_arms_gate(tmp_path, monkeypatch=None):
     reset()
-    (tmp_path / "spec.md").write_text(SPEC)
+    (tmp_path / "spec.md").write_text(BIG_SPEC)
     import os
     old = os.getcwd()
     try:
@@ -283,18 +355,21 @@ def test_shadow_mode_records_instead_of_blocking():
 
 def test_dose_cap_stops_repeated_nudges():
     reset()
-    # batching tip rule dose cap = 2 (parallelize_midrun_tools)
+    # batching tip rule dose cap = 2 (parallelize_midrun_tools); the
+    # per-turn nudge budget resets in pre_llm_call, dose cap is lifetime.
     for _ in range(4):
         mg.post_tool_call(tool_name="read_file", args={"path": "a.mjs"},
                           result="ok", status="ok", **sess())
     out1 = mg.transform_tool_result(tool_name="read_file",
                                     args={"path": "a.mjs"}, result="body", **sess())
     assert out1 and "batching tip" in out1, out1
-    # second fire ok
+    # refill the per-turn budget (new LLM turn), dose cap still allows 2nd
+    mg.pre_llm_call(conversation_id="test-session", session_id="test-session")
     out2 = mg.transform_tool_result(tool_name="read_file",
                                     args={"path": "a.mjs"}, result="body", **sess())
     assert out2 and "batching tip" in out2, out2
-    # third must be capped (dose=2)
+    # third must be capped (dose=2) even after another budget refill
+    mg.pre_llm_call(conversation_id="test-session", session_id="test-session")
     out3 = mg.transform_tool_result(tool_name="read_file",
                                     args={"path": "a.mjs"}, result="body", **sess())
     assert out3 is None or "batching tip" not in (out3 or ""), out3
@@ -302,13 +377,18 @@ def test_dose_cap_stops_repeated_nudges():
 
 def test_broad_traversal_blocked():
     reset()
+    # safety block is never bypassed by the per-session tool (review fix)
     r = mg.pre_tool_call(tool_name="terminal",
                          args={"command": "rm -rf /"}, **sess())
     assert r and r["action"] == "block" and "safety" in r["message"], r
+    # bypass does not lift the safety block, but requires a reason now
+    out = mg._bypass_tool(args={"reason": "throwaway probe"}, **sess())
+    assert '"ok": true' in out, out
     r = mg.pre_tool_call(tool_name="terminal",
-                         args={"command": "rm -rf ~/projects/app"}, **sess())
-    assert r is None or r["action"] != "block" or True  # broad-ish; just no crash
+                         args={"command": "rm -rf /"}, **sess())
+    assert r and r["action"] == "block", r
     # ordinary recursive delete inside repo is fine (not broad)
+    reset()
     assert mg.pre_tool_call(tool_name="terminal",
                             args={"command": "rm -rf build/cache"}, **sess()) is None
 

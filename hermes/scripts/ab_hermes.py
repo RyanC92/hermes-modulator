@@ -28,11 +28,40 @@ import time
 from pathlib import Path
 
 ARMS = ("vanilla", "shadow", "profiled")
+# Every arm explicitly SETS both guard keys (review fix: never inherit the
+# parent's ambient MODULATOR_GUARD_* — profiled must run with guards ON).
 ARM_ENV = {
-    "vanilla": {"MODULATOR_GUARD_OFF": "1"},
-    "shadow": {"MODULATOR_GUARD_SHADOW": "1"},
-    "profiled": {},
+    "vanilla": {"MODULATOR_GUARD_OFF": "1", "MODULATOR_GUARD_SHADOW": ""},
+    "shadow": {"MODULATOR_GUARD_OFF": "", "MODULATOR_GUARD_SHADOW": "1"},
+    "profiled": {"MODULATOR_GUARD_OFF": "", "MODULATOR_GUARD_SHADOW": ""},
 }
+_GUARD_KEYS = ("MODULATOR_GUARD_OFF", "MODULATOR_GUARD_SHADOW",
+               "MODULATOR_GUARD_ALLOW")
+
+
+def _arm_env(arm: str, base: dict | None = None) -> dict:
+    """Scrub ambient guard env, then apply the arm's explicit values."""
+    env = dict(base if base is not None else os.environ)
+    for k in _GUARD_KEYS:
+        env.pop(k, None)
+    for k, v in ARM_ENV[arm].items():
+        if v:
+            env[k] = v
+    return env
+
+
+def _git_baseline(work: Path) -> None:
+    """Init a git repo + baseline commit so green-checkpoint / hygiene /
+    cold-diff gates (which shell out to git) run against a real repo in
+    every arm (review fix: .git-stripped copies degraded all arms)."""
+    def _run(*argv: str) -> None:
+        subprocess.run(["git", *argv], cwd=work, capture_output=True, text=True,
+                       timeout=30)
+    _run("init", "-q")
+    _run("config", "user.email", "ab@harness.invalid")
+    _run("config", "user.name", "ab-harness")
+    _run("add", "-A")
+    _run("commit", "-qm", "baseline", "--allow-empty")
 
 
 def run_arm(task: dict, arm: str, model: str, out_root: Path,
@@ -42,9 +71,9 @@ def run_arm(task: dict, arm: str, model: str, out_root: Path,
     if work.exists():
         shutil.rmtree(work)
     shutil.copytree(task["repo"], work, symlinks=True,
-                    ignore=shutil.ignore_patterns(".git", "node_modules"))
-    env = dict(os.environ)
-    env.update(ARM_ENV[arm])
+                    ignore=shutil.ignore_patterns("node_modules"))
+    _git_baseline(work)
+    env = _arm_env(arm)
     started = time.time()
     result_path = work / ".ab-result.txt"
     cmd = ["hermes", "chat", "-Q", "-q", task["prompt"]]
@@ -60,6 +89,19 @@ def run_arm(task: dict, arm: str, model: str, out_root: Path,
         output = "(timeout)"
         result_path.write_text(output)
         exit_code = -1
+    # Verify the guard actually loaded for profiled/shadow arms (review
+    # fix: arms must not silently be identical). Best-effort: ask the
+    # gateway for plugin state; absence is recorded, not fatal.
+    plugin_loaded: bool | None = None
+    if arm != "vanilla":
+        try:
+            probe = subprocess.run(
+                ["hermes", "plugins", "list"],
+                capture_output=True, text=True, timeout=60, env=env)
+            plugin_loaded = "hermes-modulator" in (probe.stdout or "") \
+                or "modulator-guard" in (probe.stdout or "")
+        except Exception:  # noqa: BLE001
+            plugin_loaded = None
     duration = round(time.time() - started, 1)
     passed = None
     if task.get("check"):
@@ -80,6 +122,7 @@ def run_arm(task: dict, arm: str, model: str, out_root: Path,
         "task": task["id"], "arm": arm, "model": model,
         "duration_s": duration, "exit_code": exit_code,
         "passed": passed, "result_file": str(result_path),
+        "plugin_loaded": plugin_loaded,
     }
 
 
@@ -88,19 +131,16 @@ def summarize(out_root: Path) -> dict:
     for arm in ARMS:
         rows = []
         arm_dir = out_root / arm
-        if arm_dir.is_dir():
-            for f in sorted(arm_dir.rglob("*.json")):
-                try:
-                    rows.append(json.loads(f.read_text()))
-                except Exception:
-                    pass
-        # results are written by run command into results.json per arm
+        # Read ONLY results.json (review fix: rglob picked up copied
+        # task-repo JSON files when results.json was absent).
         rf = arm_dir / "results.json"
         if rf.is_file():
             try:
                 rows = json.loads(rf.read_text())
+                if not isinstance(rows, list):
+                    rows = []
             except Exception:
-                pass
+                rows = []
         total = len(rows)
         passed = sum(1 for r in rows if r.get("passed") is True)
         data[arm] = {"total": total, "passed": passed,

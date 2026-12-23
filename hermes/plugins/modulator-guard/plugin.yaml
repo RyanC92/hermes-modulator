@@ -1,5 +1,5 @@
 name: hermes-modulator
-version: 0.3.0
+version: 0.3.1
 manifest_version: 2
 api_version: 1
 description: "Hermes port of pi-modulator enforcement: blocks shell-patching and broad traversal, requires a pre-edit test matrix on medium/hard specs, cross-checks certifications against observed test runs, and nudges on edit-anchor/truncated-write/green-regression/hygiene/stuck-repair signals. Review verdict gates + env fact sheet + run metrics included."

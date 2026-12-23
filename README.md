@@ -38,7 +38,7 @@ Verify:
 
 ```sh
 hermes plugins doctor ~/.hermes/plugins/modulator-guard
-python3 ~/.hermes/plugins/modulator-guard/tests/test_guard.py   # 29/29
+python3 ~/.hermes/plugins/modulator-guard/tests/test_guard.py   # 30/30
 python3 hermes/profiles/validate_profiles.py                     # profile pins
 ```
 
@@ -67,7 +67,7 @@ Then start a fresh Hermes session. On a medium/hard spec (5+ `REQ-*` + Acceptanc
 | `review_verdict_gates` | `modulator_guard_complete_review` | Escalates demoted findings, triages blockers (≤3), traces evidence-only findings to production, witnesses edge cases, requires a live probe for pass verdicts. |
 | engine composition (`max_doses`, nudge budget, refusal cap, shadow) | state machine | Per-rule dose caps, ≤2 nudges/turn, ≤1 completion refusal/session, shadow telemetry mode. |
 
-Profiles: upstream ships two DeepSeek V4.1 Flash profiles (`deepseek-official-v2` for `deepseek/deepseek-flash`, `deepseek-isoquant-v2` for `isoquant/deepseek-v4.1-flash`), 18 rules each. The pathway differences (`stop_shell_patching` native-contract vs nudge; `stop_serial_lookups` prefill vs nudge) collapse in Hermes: blocking is `pre_tool_call`, nudging is `transform_tool_result`, prefill has no equivalent (batching nudge instead).
+Profiles: upstream ships two DeepSeek V4.1 Flash profiles (`deepseek-official-v2` for `deepseek/deepseek-flash`, `deepseek-isoquant-v2` for `isoquant/deepseek-v4.1-flash`), 18 rules each. The plugin does not load profile JSON at runtime — `_RULE_DOSES` hardcodes the upstream dose table (identical doses in both profiles; only pathways differ). The pathway differences (`stop_shell_patching` native-contract vs nudge; `stop_serial_lookups` prefill vs nudge) collapse in Hermes: blocking is `pre_tool_call`, nudging is `transform_tool_result`, prefill has no equivalent (batching nudge instead).
 
 A/B evaluation (Hermes):
 
@@ -76,7 +76,7 @@ python3 hermes/scripts/ab_hermes.py run --tasks tasks.json --model deepseek/deep
 python3 hermes/scripts/ab_hermes.py summary ./ab-out
 ```
 
-Each task is `{"id", "repo", "prompt", "check"|"expected_contains"}`. The upstream HTML report (`scripts/visualize-ab.mjs`) and proof-bundle packaging are Pi-specific and not ported; the Hermes summary is JSON.
+Each task is `{"id", "repo", "prompt", "check"|"expected_contains"}`. The upstream HTML report (`scripts/visualize-ab.mjs`) and proof-bundle packaging are Pi-specific and not ported; the Hermes summary is JSON. Also deliberately unported: `fresh_context_subsession` and engine `beforeSettle` (Hermes subagents have no engine-identical fresh-context contract).
 
 ## Honest limits
 

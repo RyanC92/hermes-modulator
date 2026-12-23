@@ -95,23 +95,36 @@ def load_and_validate(path: Path, expected_sha: str | None = None) -> tuple[dict
     return doc, errors
 
 
-# upstream pins (see upstream README profile table)
+# upstream pins (see upstream README profile table) — BOTH profiles pinned
 EXPECTED_SHA = {
     "deepseek-official-v2.profile.json":
         "e6cfa2b67b4c8e88ee6c5b8d37cdbc97e82631df2e3607909d3fa1fbfd109031",
+    "deepseek-isoquant-v2.profile.json":
+        "4e571cc7f94a982382435bff10a384b428eb13c2983fecda3504d25954125e12",
 }
 
 
 def main() -> int:
     here = Path(__file__).resolve()
-    # profiles live at repo-root profiles/ (upstream layout) or alongside
-    candidates = [here.parent.parent / "profiles", here.parent / "profiles"]
-    prof_dir = next((c for c in candidates if c.is_dir()), None)
-    if prof_dir is None:
-        print("no profiles/ dir found", file=sys.stderr)
+    # This file lives at hermes/profiles/validate_profiles.py; the profile
+    # JSONs live at the REPO ROOT profiles/ (upstream layout). Search
+    # ancestors for a profiles/ dir containing *.profile.json files, and
+    # FAIL when zero profiles are found (never pass vacuously).
+    prof_dir: Path | None = None
+    profiles: list[Path] = []
+    for anc in [here.parent, *here.parents]:
+        cand = anc / "profiles"
+        if cand.is_dir():
+            hits = sorted(cand.glob("*.profile.json"))
+            if hits:
+                prof_dir, profiles = cand, hits
+                break
+    if prof_dir is None or not profiles:
+        print("FAIL: no *.profile.json found under any profiles/ dir "
+              "(validator must not pass vacuously)", file=sys.stderr)
         return 2
     failed = 0
-    for p in sorted(prof_dir.glob("*.profile.json")):
+    for p in profiles:
         _, errors = load_and_validate(p, EXPECTED_SHA.get(p.name))
         if errors:
             failed += 1
@@ -120,8 +133,8 @@ def main() -> int:
                 print(f"  - {e}")
         else:
             print(f"PASS {p.name} sha256={sha256_hex(p.read_text())[:12]}...")
-    print(f"{failed} failing profile(s)")
-    return 1 if failed else 0
+    print(f"{failed} failing profile(s) of {len(profiles)}")
+    return 1 if failed or not profiles else 0
 
 
 if __name__ == "__main__":
