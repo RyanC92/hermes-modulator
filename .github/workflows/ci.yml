@@ -1,0 +1,52 @@
+name: CI
+
+# One stable required check ("CI Gate") aggregates every job that must pass.
+# Branch protection requires it; job renames/additions never break protection.
+# Tests run on every PR and push — this repo's suite is fast (~2s).
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  tests:
+    name: Node tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      # pi-integration.test.mjs loads a globally installed Pi (see demo/run-demo.mjs).
+      - name: Install Pi globally
+        run: npm install -g @earendil-works/pi-coding-agent@1.11.0 @earendil-works/pi-ai@1.11.0
+      - name: Unit tests
+        run: npm test
+
+  ci-gate:
+    name: CI Gate
+    needs: [tests]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Enforce final CI verdict
+        env:
+          TESTS_RESULT: ${{ needs.tests.result }}
+        run: |
+          echo "tests=$TESTS_RESULT"
+          if [ "$TESTS_RESULT" != "success" ]; then
+            echo "::error::CI Gate failed: tests=$TESTS_RESULT"
+            exit 1
+          fi
