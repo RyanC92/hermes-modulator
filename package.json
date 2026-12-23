@@ -1,0 +1,63 @@
+{
+  "name": "@pathguided/pi-modulator",
+  "version": "0.1.0",
+  "description": "Model-specific runtime guards and spec, build, and review skills for Pi",
+  "type": "module",
+  "license": "GPL-3.0-only",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "coding-agent",
+    "agent-harness",
+    "llm"
+  ],
+  "files": [
+    "extensions",
+    "skills",
+    "src",
+    "schema",
+    "profiles",
+    "demo",
+    "scripts",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "exports": {
+    ".": "./extensions/modulator.ts",
+    "./profile-loader": "./src/profile-loader.mjs",
+    "./schema-validator": "./src/schema-validator.mjs",
+    "./spec-parser": "./src/spec-parser.mjs",
+    "./engine": "./src/engine.mjs",
+    "./schema": "./schema/profile.schema.json",
+    "./profiles/deepseek-official-v2": "./profiles/deepseek-official-v2.profile.json",
+    "./profiles/deepseek-isoquant-v2": "./profiles/deepseek-isoquant-v2.profile.json"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/modulator.ts"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-ai": "*",
+    "typebox": "*"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "demo": "node demo/run-demo.mjs",
+    "ab": "node scripts/ab.mjs",
+    "visualize": "node scripts/visualize-ab.mjs",
+    "smoke": "scripts/smoke-test.sh"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/PathGuided/pi-modulator.git"
+  }
+}

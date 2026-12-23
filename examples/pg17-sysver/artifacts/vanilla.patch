@@ -1,0 +1,4296 @@
+diff --git a/src/backend/catalog/heap.c b/src/backend/catalog/heap.c
+index 52d9b1b..15abfba 100644
+--- a/src/backend/catalog/heap.c
++++ b/src/backend/catalog/heap.c
+@@ -1245,6 +1245,8 @@ InsertPgClassTuple(Relation pg_class_desc,
+ 	values[Anum_pg_class_relreplident - 1] = CharGetDatum(rd_rel->relreplident);
+ 	values[Anum_pg_class_relispartition - 1] = BoolGetDatum(rd_rel->relispartition);
+ 	values[Anum_pg_class_relrewrite - 1] = ObjectIdGetDatum(rd_rel->relrewrite);
++	values[Anum_pg_class_relhistoryid - 1] = ObjectIdGetDatum(rd_rel->relhistoryid);
++	values[Anum_pg_class_relishistory - 1] = BoolGetDatum(rd_rel->relishistory);
+ 	values[Anum_pg_class_relfrozenxid - 1] = TransactionIdGetDatum(rd_rel->relfrozenxid);
+ 	values[Anum_pg_class_relminmxid - 1] = MultiXactIdGetDatum(rd_rel->relminmxid);
+ 	if (relacl != (Datum) 0)
+@@ -1315,6 +1317,8 @@ AddNewRelationTuple(Relation pg_class_desc,
+ 
+ 	/* relispartition is always set by updating this tuple later */
+ 	new_rel_reltup->relispartition = false;
++	new_rel_reltup->relhistoryid = InvalidOid;
++	new_rel_reltup->relishistory = false;
+ 
+ 	/* fill rd_att's type ID with something sane even if reltype is zero */
+ 	new_rel_desc->rd_att->tdtypeid = new_type_oid ? new_type_oid : RECORDOID;
+@@ -3908,6 +3912,70 @@ RemovePartitionKeyByRelId(Oid relid)
+ 	table_close(rel, RowExclusiveLock);
+ }
+ 
++/*
++ * SetRelationHistoryFields
++ *		Update pg_class.relhistoryid and relishistory for a relation.
++ */
++void
++SetRelationHistoryFields(Oid relid, Oid histoid, bool ishist)
++{
++	Relation	classRel;
++	HeapTuple	tuple;
++	Form_pg_class classForm;
++
++	classRel = table_open(RelationRelationId, RowExclusiveLock);
++	tuple = SearchSysCacheCopy1(RELOID, ObjectIdGetDatum(relid));
++	if (!HeapTupleIsValid(tuple))
++		elog(ERROR, "cache lookup failed for relation %u", relid);
++	classForm = (Form_pg_class) GETSTRUCT(tuple);
++	classForm->relhistoryid = histoid;
++	classForm->relishistory = ishist;
++	CatalogTupleUpdate(classRel, &tuple->t_self, tuple);
++	CacheInvalidateRelcacheByTuple(tuple);
++	heap_freetuple(tuple);
++	table_close(classRel, RowExclusiveLock);
++}
++
++/*
++ * GetRelationHistoryId
++ *		Return pg_class.relhistoryid for a relation, or InvalidOid.
++ */
++Oid
++GetRelationHistoryId(Oid relid)
++{
++	HeapTuple	tuple;
++	Form_pg_class classForm;
++	Oid			histoid;
++
++	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
++	if (!HeapTupleIsValid(tuple))
++		return InvalidOid;
++	classForm = (Form_pg_class) GETSTRUCT(tuple);
++	histoid = classForm->relhistoryid;
++	ReleaseSysCache(tuple);
++	return histoid;
++}
++
++/*
++ * IsHistoryRelation
++ *		Return true if relation is a system-versioning companion history table.
++ */
++bool
++IsHistoryRelation(Oid relid)
++{
++	HeapTuple	tuple;
++	Form_pg_class classForm;
++	bool		is_hist;
++
++	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
++	if (!HeapTupleIsValid(tuple))
++		return false;
++	classForm = (Form_pg_class) GETSTRUCT(tuple);
++	is_hist = classForm->relishistory;
++	ReleaseSysCache(tuple);
++	return is_hist;
++}
++
+ /*
+  * StorePartitionBound
+  *		Update pg_class tuple of rel to store the partition bound and set
+diff --git a/src/backend/commands/copy.c b/src/backend/commands/copy.c
+index 6b06ff6..9de3e05 100644
+--- a/src/backend/commands/copy.c
++++ b/src/backend/commands/copy.c
+@@ -124,6 +124,12 @@ DoCopy(ParseState *pstate, const CopyStmt *stmt,
+ 		/* Open and lock the relation, using the appropriate lock type. */
+ 		rel = table_openrv(stmt->relation, lockmode);
+ 
++		if (is_from && rel->rd_rel->relishistory)
++			ereport(ERROR,
++					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
++					 errmsg("cannot modify system versioning history table \"%s\"",
++							RelationGetRelationName(rel))));
++
+ 		relid = RelationGetRelid(rel);
+ 
+ 		nsitem = addRangeTableEntryForRelation(pstate, rel, lockmode,
+diff --git a/src/backend/commands/copyfrom.c b/src/backend/commands/copyfrom.c
+index 8407b3a..df9c462 100644
+--- a/src/backend/commands/copyfrom.c
++++ b/src/backend/commands/copyfrom.c
+@@ -1186,6 +1186,8 @@ CopyFrom(CopyFromState cstate)
+ 			}
+ 			else
+ 			{
++				ExecStampSystemTime(resultRelInfo->ri_RelationDesc, myslot, estate);
++
+ 				/* Compute stored generated columns */
+ 				if (resultRelInfo->ri_RelationDesc->rd_att->constr &&
+ 					resultRelInfo->ri_RelationDesc->rd_att->constr->has_generated_stored)
+diff --git a/src/backend/commands/tablecmds.c b/src/backend/commands/tablecmds.c
+index c643682..a2735ac 100644
+--- a/src/backend/commands/tablecmds.c
++++ b/src/backend/commands/tablecmds.c
+@@ -688,8 +688,39 @@ static List *GetParentedForeignKeyRefs(Relation partition);
+ static void ATDetachCheckNoForeignKeyRefs(Relation partition);
+ static char GetAttributeCompression(Oid atttypid, const char *compression);
+ static char GetAttributeStorage(Oid atttypid, const char *storagemode);
++static void CheckNotSysVerPeriodColumn(Relation rel, const char *colName, const char *action);
++static List *make_sysver_history_ddl_cmds(List *cmds);
++static void CreateSystemVersionHistory(Relation rel, CreateStmt *stmt,
++									   Oid namespaceId, Oid tablespaceId, Oid ownerId,
++									   Oid accessMethodId, Oid *historyId);
+ 
+ 
++/*
++ * CheckNotSysVerPeriodColumn
++ *		Reject operations on system-versioning period columns.
++ */
++static void
++CheckNotSysVerPeriodColumn(Relation rel, const char *colName, const char *action)
++{
++	HeapTuple	tuple;
++	Form_pg_attribute att;
++
++	tuple = SearchSysCacheAttName(RelationGetRelid(rel), colName);
++	if (!HeapTupleIsValid(tuple))
++		return;
++	att = (Form_pg_attribute) GETSTRUCT(tuple);
++	if (att->attgenerated == ATTRIBUTE_GENERATED_ROW_START ||
++		att->attgenerated == ATTRIBUTE_GENERATED_ROW_END)
++	{
++		ReleaseSysCache(tuple);
++		ereport(ERROR,
++				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
++				 errmsg("cannot %s system versioning period column \"%s\"",
++						action, colName)));
++	}
++	ReleaseSysCache(tuple);
++}
++
+ /* ----------------------------------------------------------------
+  *		DefineRelation
+  *				Creates a new relation.
+@@ -748,6 +779,14 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
+ 				(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
+ 				 errmsg("ON COMMIT can only be used on temporary tables")));
+ 
++	if (stmt->system_versioning &&
++		(relkind != RELKIND_RELATION || stmt->partspec != NULL ||
++		 stmt->inhRelations != NIL || stmt->ofTypename != NULL ||
++		 stmt->partbound != NULL))
++		ereport(ERROR,
++				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++				 errmsg("system-versioned tables are not supported for partitioned, inherited, typed, or foreign tables")));
++
+ 	if (stmt->partspec != NULL)
+ 	{
+ 		if (relkind != RELKIND_RELATION)
+@@ -807,6 +846,12 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
+ 
+ 		parentOid = RangeVarGetRelid(rv, parentLockmode, false);
+ 
++		if (IsHistoryRelation(parentOid) || OidIsValid(GetRelationHistoryId(parentOid)))
++			ereport(ERROR,
++					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++					 errmsg("cannot inherit from system-versioned or history table \"%s\"",
++							rv->relname)));
++
+ 		/*
+ 		 * Reject duplications in the list of parents.
+ 		 */
+@@ -1292,6 +1337,14 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
+ 		AddRelationNewConstraints(rel, NIL, stmt->constraints,
+ 								  true, true, false, queryString);
+ 
++	if (stmt->system_versioning)
++	{
++		Oid			historyId = InvalidOid;
++
++		CreateSystemVersionHistory(rel, stmt, namespaceId, tablespaceId,
++								   ownerId, accessMethodId, &historyId);
++	}
++
+ 	ObjectAddressSet(address, RelationRelationId, relationId);
+ 
+ 	/*
+@@ -1303,6 +1356,227 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
+ 	return address;
+ }
+ 
++/*
++ * CreateSystemVersionHistory
++ *		Create the companion history table and its index for a new
++ *		system-versioned table.
++ */
++/*
++ * Build the subset of ALTER TABLE commands that must be replayed on a
++ * system-versioned table's companion history table.  Main-table-only
++ * properties (defaults, constraints, identity, generated expressions,
++ * NOT NULL) are stripped from added columns.
++ */
++static List *
++make_sysver_history_ddl_cmds(List *cmds)
++{
++	List	   *result = NIL;
++	ListCell   *lc;
++
++	foreach(lc, cmds)
++	{
++		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
++		AlterTableCmd *newcmd = copyObject(cmd);
++
++		switch (cmd->subtype)
++		{
++			case AT_AddColumn:
++				{
++					ColumnDef  *col = castNode(ColumnDef, newcmd->def);
++
++					col->constraints = NIL;
++					col->raw_default = NULL;
++					col->cooked_default = NULL;
++					/* Map serial pseudo-types to their underlying integer types. */
++					if (col->typeName &&
++						list_length(col->typeName->names) == 1 &&
++						!col->typeName->pct_type)
++					{
++						char	   *tn = strVal(linitial(col->typeName->names));
++
++						if (strcmp(tn, "smallserial") == 0 || strcmp(tn, "serial2") == 0)
++							linitial(col->typeName->names) = makeString(pstrdup("int2"));
++						else if (strcmp(tn, "serial") == 0 || strcmp(tn, "serial4") == 0)
++							linitial(col->typeName->names) = makeString(pstrdup("int4"));
++						else if (strcmp(tn, "bigserial") == 0 || strcmp(tn, "serial8") == 0)
++							linitial(col->typeName->names) = makeString(pstrdup("int8"));
++					}
++					col->identity = '\0';
++					col->identitySequence = NULL;
++					col->generated = '\0';
++					col->is_not_null = false;
++					col->is_from_type = false;
++					col->inhcount = 0;
++					col->is_local = true;
++					col->compression = NULL;
++					col->storage = 0;
++					col->storage_name = NULL;
++					col->fdwoptions = NIL;
++					newcmd->recurse = false;
++					result = lappend(result, newcmd);
++					break;
++				}
++			case AT_DropColumn:
++				newcmd->recurse = false;
++				result = lappend(result, newcmd);
++				break;
++			case AT_AlterColumnType:
++				{
++					ColumnDef  *col = castNode(ColumnDef, newcmd->def);
++
++					col->constraints = NIL;
++					col->identity = '\0';
++					col->identitySequence = NULL;
++					col->generated = '\0';
++					col->is_not_null = false;
++					col->is_from_type = false;
++					col->inhcount = 0;
++					col->is_local = true;
++					col->fdwoptions = NIL;
++					newcmd->recurse = false;
++					result = lappend(result, newcmd);
++					break;
++				}
++			case AT_ChangeOwner:
++				newcmd->recurse = false;
++				result = lappend(result, newcmd);
++				break;
++			default:
++				break;
++		}
++	}
++	return result;
++}
++
++static void
++CreateSystemVersionHistory(Relation rel, CreateStmt *stmt,
++						   Oid namespaceId, Oid tablespaceId, Oid ownerId,
++						   Oid accessMethodId, Oid *historyId)
++{
++	char		histname[NAMEDATALEN];
++	TupleDesc	srcdesc = RelationGetDescr(rel);
++	TupleDesc	histdesc;
++	AttrNumber	startatt = InvalidAttrNumber;
++	AttrNumber	endatt = InvalidAttrNumber;
++	int			i;
++	Oid			histid;
++	ObjectAddress mainobj;
++	ObjectAddress histobj;
++	IndexStmt  *idxstmt;
++	IndexElem  *ielem;
++	RangeVar   *histrv;
++
++	for (i = 0; i < srcdesc->natts; i++)
++	{
++		Form_pg_attribute attr = TupleDescAttr(srcdesc, i);
++
++		if (attr->attgenerated == ATTRIBUTE_GENERATED_ROW_START)
++			startatt = attr->attnum;
++		else if (attr->attgenerated == ATTRIBUTE_GENERATED_ROW_END)
++			endatt = attr->attnum;
++	}
++	if (startatt == InvalidAttrNumber || endatt == InvalidAttrNumber)
++		elog(ERROR, "system-versioned table lacks period columns");
++
++	snprintf(histname, sizeof(histname), "pg_sysver_%u",
++			 RelationGetRelid(rel));
++	histdesc = CreateTupleDescCopy(srcdesc);
++	histdesc->tdtypeid = RECORDOID;
++	histdesc->tdtypmod = -1;
++
++	histid = heap_create_with_catalog(histname,
++									 namespaceId,
++									 tablespaceId,
++									 InvalidOid,
++									 InvalidOid,
++									 InvalidOid,
++									 ownerId,
++									 accessMethodId,
++									 histdesc,
++									 NIL,
++									 RELKIND_RELATION,
++									 rel->rd_rel->relpersistence,
++									 false,
++									 false,
++									 ONCOMMIT_NOOP,
++									 (Datum) 0,
++									 false,
++									 allowSystemTableMods,
++									 true,
++									 InvalidOid,
++									 NULL);
++
++	CommandCounterIncrement();
++
++	SetRelationHistoryFields(histid, InvalidOid, true);
++	SetRelationHistoryFields(RelationGetRelid(rel), histid, false);
++	rel->rd_rel->relhistoryid = histid;
++
++	ObjectAddressSet(mainobj, RelationRelationId, RelationGetRelid(rel));
++	ObjectAddressSet(histobj, RelationRelationId, histid);
++	recordDependencyOn(&histobj, &mainobj, DEPENDENCY_INTERNAL);
++
++	CommandCounterIncrement();
++
++	/* Create btree index on (end_col, start_col) */
++	idxstmt = makeNode(IndexStmt);
++	idxstmt->idxname = psprintf("pg_sysver_%u_idx",
++							 RelationGetRelid(rel));
++	histrv = makeRangeVar(get_namespace_name(namespaceId), histname, -1);
++	histrv->inh = false;
++	idxstmt->relation = histrv;
++	idxstmt->accessMethod = DEFAULT_INDEX_TYPE;
++	idxstmt->tableSpace = NULL;
++	idxstmt->indexParams = NIL;
++
++	ielem = makeNode(IndexElem);
++	ielem->name = pstrdup(NameStr(TupleDescAttr(srcdesc, endatt - 1)->attname));
++	ielem->expr = NULL;
++	ielem->indexcolname = NULL;
++	ielem->collation = NIL;
++	ielem->opclass = NIL;
++	ielem->opclassopts = NIL;
++	ielem->ordering = SORTBY_DEFAULT;
++	ielem->nulls_ordering = SORTBY_NULLS_DEFAULT;
++	idxstmt->indexParams = lappend(idxstmt->indexParams, ielem);
++
++	ielem = makeNode(IndexElem);
++	ielem->name = pstrdup(NameStr(TupleDescAttr(srcdesc, startatt - 1)->attname));
++	ielem->expr = NULL;
++	ielem->indexcolname = NULL;
++	ielem->collation = NIL;
++	ielem->opclass = NIL;
++	ielem->opclassopts = NIL;
++	ielem->ordering = SORTBY_DEFAULT;
++	ielem->nulls_ordering = SORTBY_NULLS_DEFAULT;
++	idxstmt->indexParams = lappend(idxstmt->indexParams, ielem);
++
++	idxstmt->indexIncludingParams = NIL;
++	idxstmt->options = NIL;
++	idxstmt->whereClause = NULL;
++	idxstmt->excludeOpNames = NIL;
++	idxstmt->idxcomment = NULL;
++	idxstmt->indexOid = InvalidOid;
++	idxstmt->oldNumber = InvalidRelFileNumber;
++	idxstmt->oldCreateSubid = InvalidSubTransactionId;
++	idxstmt->oldFirstRelfilelocatorSubid = InvalidSubTransactionId;
++	idxstmt->unique = false;
++	idxstmt->nulls_not_distinct = false;
++	idxstmt->primary = false;
++	idxstmt->isconstraint = false;
++	idxstmt->deferrable = false;
++	idxstmt->initdeferred = false;
++	idxstmt->transformed = true;
++	idxstmt->concurrent = false;
++	idxstmt->if_not_exists = false;
++	idxstmt->reset_default_tblspc = false;
++
++	DefineIndex(histid, idxstmt, InvalidOid, InvalidOid, InvalidOid, -1,
++				false, false, false, false, false);
++
++	*historyId = histid;
++}
++
+ /*
+  * BuildDescForRelation
+  *
+@@ -1994,6 +2268,23 @@ ExecuteTruncateGuts(List *explicit_rels,
+ 		}
+ 	}
+ 
++	/* Reject truncation of system-versioned or history tables */
++	foreach(cell, rels)
++	{
++		Relation	rel = (Relation) lfirst(cell);
++
++		if (rel->rd_rel->relishistory)
++			ereport(ERROR,
++					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
++					 errmsg("cannot truncate system versioning history table \"%s\"",
++							RelationGetRelationName(rel))));
++		if (OidIsValid(rel->rd_rel->relhistoryid))
++			ereport(ERROR,
++					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++					 errmsg("cannot truncate system-versioned table \"%s\"",
++							RelationGetRelationName(rel))));
++	}
++
+ 	/*
+ 	 * Check foreign key references.  In CASCADE mode, this should be
+ 	 * unnecessary since we just pulled in all the references; but as a
+@@ -3887,6 +4178,11 @@ RangeVarCallbackForRenameAttribute(const RangeVar *rv, Oid relid, Oid oldrelid,
+ 	if (!HeapTupleIsValid(tuple))
+ 		return;					/* concurrently dropped */
+ 	form = (Form_pg_class) GETSTRUCT(tuple);
++	if (form->relishistory)
++		ereport(ERROR,
++				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
++				 errmsg("cannot alter system versioning history table \"%s\"",
++						NameStr(form->relname))));
+ 	renameatt_check(relid, form, false);
+ 	ReleaseSysCache(tuple);
+ }
+@@ -3926,6 +4222,23 @@ renameatt(RenameStmt *stmt)
+ 						   0,	/* expected inhcount */
+ 						   stmt->behavior);
+ 
++	/* Propagate column rename to the companion history table, if any. */
++	{
++		Oid			histoid = GetRelationHistoryId(relid);
++
++		if (OidIsValid(histoid))
++		{
++			CommandCounterIncrement();
++			(void) renameatt_internal(histoid,
++									  stmt->subname,
++									  stmt->newname,
++									  false,
++									  false,
++									  0,
++									  stmt->behavior);
++		}
++	}
++
+ 	ObjectAddressSubSet(address, RelationRelationId, relid, attnum);
+ 
+ 	return address;
+@@ -4423,13 +4736,60 @@ AlterTable(AlterTableStmt *stmt, LOCKMODE lockmode,
+ 		   AlterTableUtilityContext *context)
+ {
+ 	Relation	rel;
++	Oid			histoid;
++	List	   *histcmds = NIL;
+ 
+ 	/* Caller is required to provide an adequate lock. */
+ 	rel = relation_open(context->relid, NoLock);
+ 
++	if (rel->rd_rel->relishistory)
++		ereport(ERROR,
++				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
++				 errmsg("cannot alter system versioning history table \"%s\"",
++						RelationGetRelationName(rel))));
++
+ 	CheckAlterTableIsSafe(rel);
+ 
++	histoid = rel->rd_rel->relhistoryid;
++	if (OidIsValid(histoid))
++	{
++		histcmds = make_sysver_history_ddl_cmds(stmt->cmds);
++		if (histcmds != NIL)
++			LockRelationOid(histoid, lockmode);
++	}
++
+ 	ATController(stmt, rel, stmt->cmds, stmt->relation->inh, lockmode, context);
++
++	if (histcmds != NIL)
++	{
++		AlterTableUtilityContext hcontext;
++		Relation	histrel;
++		AlterTableStmt *hstmt;
++		RangeVar   *hrv;
++
++		CommandCounterIncrement();
++
++		histrel = relation_open(histoid, NoLock);
++		hrv = makeRangeVar(get_namespace_name(RelationGetNamespace(histrel)),
++						  pstrdup(RelationGetRelationName(histrel)), -1);
++		hrv->inh = false;
++		hstmt = makeNode(AlterTableStmt);
++		hstmt->relation = hrv;
++		hstmt->cmds = histcmds;
++		hstmt->objtype = OBJECT_TABLE;
++		hstmt->missing_ok = false;
++
++		if (context != NULL)
++			hcontext = *context;
++		else
++		{
++			memset(&hcontext, 0, sizeof(hcontext));
++			hcontext.queryString = "";
++		}
++		hcontext.relid = histoid;
++
++		ATController(hstmt, histrel, histcmds, false, lockmode, &hcontext);
++	}
+ }
+ 
+ /*
+@@ -4876,6 +5236,25 @@ ATPrepCmd(List **wqueue, Relation rel, AlterTableCmd *cmd,
+ 			break;
+ 		case AT_AddIdentity:
+ 			ATSimplePermissions(cmd->subtype, rel, ATT_TABLE | ATT_VIEW | ATT_FOREIGN_TABLE);
++			{
++				HeapTuple	att_tup;
++				Form_pg_attribute att;
++
++				att_tup = SearchSysCacheAttName(RelationGetRelid(rel), cmd->name);
++				if (HeapTupleIsValid(att_tup))
++				{
++					att = (Form_pg_attribute) GETSTRUCT(att_tup);
++					if (att->attgenerated)
++					{
++						ReleaseSysCache(att_tup);
++						ereport(ERROR,
++								(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
++								 errmsg("cannot add identity to generated column \"%s\"",
++										cmd->name)));
++					}
++					ReleaseSysCache(att_tup);
++				}
++			}
+ 			/* Set up recursion for phase 2; no other prep needed */
+ 			if (recurse)
+ 				cmd->recurse = true;
+@@ -8143,6 +8522,17 @@ ATExecDropNotNull(Relation rel, const char *colName, LOCKMODE lockmode)
+ 				 errmsg("cannot alter system column \"%s\"",
+ 						colName)));
+ 
++	if (attTup->attgenerated == ATTRIBUTE_GENERATED_ROW_START ||
++		attTup->attgenerated == ATTRIBUTE_GENERATED_ROW_END)
++	{
++		heap_freetuple(tuple);
++		table_close(attr_rel, RowExclusiveLock);
++		ereport(ERROR,
++				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
++				 errmsg("cannot drop NOT NULL on system versioning period column \"%s\"",
++						colName)));
++	}
++
+ 	if (attTup->attidentity)
+ 		ereport(ERROR,
+ 				(errcode(ERRCODE_SYNTAX_ERROR),
+@@ -8628,6 +9018,16 @@ ATExecAddIdentity(Relation rel, const char *colName,
+ 				 errmsg("cannot alter system column \"%s\"",
+ 						colName)));
+ 
++	if (attTup->attgenerated)
++	{
++		heap_freetuple(tuple);
++		table_close(attrelation, RowExclusiveLock);
++		ereport(ERROR,
++				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
++				 errmsg("cannot add identity to generated column \"%s\"",
++						colName)));
++	}
++
+ 	/*
+ 	 * Creating a column as identity implies NOT NULL, so adding the identity
+ 	 * to an existing column that is not NOT NULL would create a state that
+@@ -9550,6 +9950,8 @@ ATPrepDropColumn(List **wqueue, Relation rel, bool recurse, bool recursing,
+ 				 AlterTableCmd *cmd, LOCKMODE lockmode,
+ 				 AlterTableUtilityContext *context)
+ {
++	CheckNotSysVerPeriodColumn(rel, cmd->name, "drop");
++
+ 	if (rel->rd_rel->reloftype && !recursing)
+ 		ereport(ERROR,
+ 				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+@@ -13450,6 +13852,16 @@ ATPrepAlterColumnType(List **wqueue,
+ 				 errmsg("cannot alter system column \"%s\"",
+ 						colName)));
+ 
++	if (attTup->attgenerated == ATTRIBUTE_GENERATED_ROW_START ||
++		attTup->attgenerated == ATTRIBUTE_GENERATED_ROW_END)
++	{
++		ReleaseSysCache(tuple);
++		ereport(ERROR,
++				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
++				 errmsg("cannot alter type of system versioning period column \"%s\"",
++						colName)));
++	}
++
+ 	/*
+ 	 * Cannot specify USING when altering type of a generated column, because
+ 	 * that would violate the generation expression.
+@@ -16312,6 +16724,12 @@ ATExecEnableDisableRule(Relation rel, const char *rulename,
+ static void
+ ATPrepAddInherit(Relation child_rel)
+ {
++	if (child_rel->rd_rel->relishistory ||
++		OidIsValid(child_rel->rd_rel->relhistoryid))
++		ereport(ERROR,
++				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++				 errmsg("cannot change inheritance of system-versioned or history table")));
++
+ 	if (child_rel->rd_rel->reloftype)
+ 		ereport(ERROR,
+ 				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+@@ -16345,6 +16763,13 @@ ATExecAddInherit(Relation child_rel, RangeVar *parent, LOCKMODE lockmode)
+ 	 */
+ 	parent_rel = table_openrv(parent, ShareUpdateExclusiveLock);
+ 
++	if (parent_rel->rd_rel->relishistory ||
++		OidIsValid(parent_rel->rd_rel->relhistoryid))
++		ereport(ERROR,
++				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++				 errmsg("cannot inherit from system-versioned or history table \"%s\"",
++						parent->relname)));
++
+ 	/*
+ 	 * Must be owner of both parent and child -- child was checked by
+ 	 * ATSimplePermissions call in ATPrepCmd
+@@ -17935,6 +18360,17 @@ AlterTableNamespace(AlterObjectSchemaStmt *stmt, Oid *oldschema)
+ 
+ 	objsMoved = new_object_addresses();
+ 	AlterTableNamespaceInternal(rel, oldNspOid, nspOid, objsMoved);
++
++	/* Move the companion history table and its index along with the main table. */
++	if (OidIsValid(rel->rd_rel->relhistoryid))
++	{
++		Oid			histoid = rel->rd_rel->relhistoryid;
++		Relation	histrel;
++
++		histrel = relation_open(histoid, AccessExclusiveLock);
++		AlterTableNamespaceInternal(histrel, oldNspOid, nspOid, objsMoved);
++		relation_close(histrel, NoLock);
++	}
+ 	free_object_addresses(objsMoved);
+ 
+ 	ObjectAddressSet(myself, RelationRelationId, relid);
+@@ -18539,6 +18975,12 @@ RangeVarCallbackForAlterRelation(const RangeVar *rv, Oid relid, Oid oldrelid,
+ 	classform = (Form_pg_class) GETSTRUCT(tuple);
+ 	relkind = classform->relkind;
+ 
++	if (classform->relishistory)
++		ereport(ERROR,
++				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
++				 errmsg("cannot alter system versioning history table \"%s\"",
++						rv->relname)));
++
+ 	/* Must own relation. */
+ 	if (!object_ownercheck(RelationRelationId, relid, GetUserId()))
+ 		aclcheck_error(ACLCHECK_NOT_OWNER, get_relkind_objtype(get_rel_relkind(relid)), rv->relname);
+@@ -19204,6 +19646,12 @@ ATExecAttachPartition(List **wqueue, Relation rel, PartitionCmd *cmd,
+ 
+ 	attachrel = table_openrv(cmd->name, AccessExclusiveLock);
+ 
++	if (rel->rd_rel->relishistory || OidIsValid(rel->rd_rel->relhistoryid) ||
++		attachrel->rd_rel->relishistory || OidIsValid(attachrel->rd_rel->relhistoryid))
++		ereport(ERROR,
++				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++				 errmsg("cannot attach partition involving system-versioned or history table")));
++
+ 	/*
+ 	 * XXX I think it'd be a good idea to grab locks on all tables referenced
+ 	 * by FKs at this point also.
+diff --git a/src/backend/executor/nodeModifyTable.c b/src/backend/executor/nodeModifyTable.c
+index c24a129..67d2573 100644
+--- a/src/backend/executor/nodeModifyTable.c
++++ b/src/backend/executor/nodeModifyTable.c
+@@ -52,8 +52,11 @@
+ 
+ #include "postgres.h"
+ 
++#include "access/detoast.h"
++#include "access/table.h"
+ #include "access/htup_details.h"
+ #include "access/tableam.h"
++#include "catalog/pg_attribute.h"
+ #include "access/xact.h"
+ #include "commands/trigger.h"
+ #include "executor/execPartition.h"
+@@ -78,6 +81,15 @@ typedef struct MTTargetRelLookup
+ 	int			relationIndex;	/* rel's index in resultRelInfo[] array */
+ } MTTargetRelLookup;
+ 
++typedef struct SysVerExecState
++{
++	Oid			histoid;
++	Relation	histrel;
++	ResultRelInfo histri;
++	TupleTableSlot *oldSlot;
++	TupleTableSlot *histSlot;
++} SysVerExecState;
++
+ /*
+  * Context struct for a ModifyTable operation, containing basic execution
+  * state and some output variables populated by ExecUpdateAct() and
+@@ -559,6 +571,273 @@ ExecComputeStoredGenerated(ResultRelInfo *resultRelInfo,
+ 	MemoryContextSwitchTo(oldContext);
+ }
+ 
++/*
++ * ExecStampSystemTime
++ *		Stamp period columns on a tuple being inserted/updated.
++ */
++void
++ExecStampSystemTime(Relation rel, TupleTableSlot *slot, EState *estate)
++{
++	TupleDesc	tupdesc = RelationGetDescr(rel);
++	AttrNumber	startatt = InvalidAttrNumber;
++	AttrNumber	endatt = InvalidAttrNumber;
++	int			natts = tupdesc->natts;
++	int			i;
++	Datum	   *values;
++	bool	   *nulls;
++	MemoryContext oldcontext;
++
++	if (!OidIsValid(rel->rd_rel->relhistoryid))
++		return;
++
++	for (i = 0; i < natts; i++)
++	{
++		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
++
++		if (attr->attgenerated == ATTRIBUTE_GENERATED_ROW_START)
++			startatt = attr->attnum;
++		else if (attr->attgenerated == ATTRIBUTE_GENERATED_ROW_END)
++			endatt = attr->attnum;
++	}
++	if (startatt == InvalidAttrNumber || endatt == InvalidAttrNumber)
++		elog(ERROR, "system-versioned relation lacks period columns");
++
++	oldcontext = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
++	slot_getallattrs(slot);
++	values = (Datum *) palloc(sizeof(Datum) * natts);
++	nulls = (bool *) palloc(sizeof(bool) * natts);
++	for (i = 0; i < natts; i++)
++	{
++		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
++
++		nulls[i] = slot->tts_isnull[i];
++		if (!nulls[i])
++			values[i] = datumCopy(slot->tts_values[i], attr->attbyval, attr->attlen);
++	}
++	values[startatt - 1] = TimestampTzGetDatum(GetCurrentTransactionStartTimestamp());
++	nulls[startatt - 1] = false;
++	values[endatt - 1] = TimestampTzGetDatum(DT_NOEND);
++	nulls[endatt - 1] = false;
++
++	ExecClearTuple(slot);
++	memcpy(slot->tts_values, values, sizeof(Datum) * natts);
++	memcpy(slot->tts_isnull, nulls, sizeof(bool) * natts);
++	ExecStoreVirtualTuple(slot);
++	ExecMaterializeSlot(slot);
++	MemoryContextSwitchTo(oldcontext);
++}
++
++static SysVerExecState *
++GetSysVerExecState(ResultRelInfo *resultRelInfo, Relation rel, EState *estate)
++{
++	SysVerExecState *state = (SysVerExecState *) resultRelInfo->ri_SysVerState;
++	MemoryContext oldcontext;
++
++	if (state != NULL)
++		return state;
++
++	oldcontext = MemoryContextSwitchTo(estate->es_query_cxt);
++	state = (SysVerExecState *) palloc0(sizeof(SysVerExecState));
++	state->histoid = rel->rd_rel->relhistoryid;
++	if (!OidIsValid(state->histoid))
++	{
++		MemoryContextSwitchTo(oldcontext);
++		return NULL;
++	}
++
++	state->histrel = table_open(state->histoid, RowExclusiveLock);
++	InitResultRelInfo(&state->histri, state->histrel, 0, NULL, 0);
++	ExecOpenIndices(&state->histri, false);
++	state->oldSlot = table_slot_create(rel, NULL);
++	state->histSlot = table_slot_create(state->histrel, NULL);
++	resultRelInfo->ri_SysVerState = state;
++	MemoryContextSwitchTo(oldcontext);
++	return state;
++}
++
++static void
++CleanupSysVerExecState(ResultRelInfo *resultRelInfo)
++{
++	SysVerExecState *state = (SysVerExecState *) resultRelInfo->ri_SysVerState;
++
++	if (state == NULL)
++		return;
++	if (state->histri.ri_NumIndices > 0)
++		ExecCloseIndices(&state->histri);
++	if (state->oldSlot)
++		ExecDropSingleTupleTableSlot(state->oldSlot);
++	if (state->histSlot)
++		ExecDropSingleTupleTableSlot(state->histSlot);
++	if (state->histrel)
++		table_close(state->histrel, NoLock);
++	resultRelInfo->ri_SysVerState = NULL;
++}
++
++/*
++ * SysVerCaptureOldTuple
++ *		Fetch pre-image and validate outcome rules before changing a row.
++ */
++static SysVerExecState *
++SysVerCaptureOldTuple(ResultRelInfo *resultRelInfo, Relation rel,
++					  ItemPointer tupleid, EState *estate,
++					  TimestampTz *oldStartOut,
++					  TransactionId *oldXminOut,
++					  TimestampTz *txTsOut)
++{
++	SysVerExecState *state;
++	TupleDesc	tupdesc = RelationGetDescr(rel);
++	AttrNumber	startatt = InvalidAttrNumber;
++	int			i;
++	Datum		startDatum;
++	bool		isnull;
++	TimestampTz txTs = GetCurrentTransactionStartTimestamp();
++	TimestampTz oldStart;
++
++	if (!OidIsValid(rel->rd_rel->relhistoryid))
++		return NULL;
++
++	state = GetSysVerExecState(resultRelInfo, rel, estate);
++	if (state == NULL)
++		return NULL;
++
++	for (i = 0; i < tupdesc->natts; i++)
++	{
++		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
++
++		if (attr->attgenerated == ATTRIBUTE_GENERATED_ROW_START)
++		{
++			startatt = attr->attnum;
++			break;
++		}
++	}
++	if (startatt == InvalidAttrNumber)
++		elog(ERROR, "system-versioned relation lacks ROW START column");
++
++	if (!table_tuple_fetch_row_version(rel, tupleid, SnapshotAny,
++									   state->oldSlot))
++		elog(ERROR, "failed to fetch tuple being modified");
++	ExecMaterializeSlot(state->oldSlot);
++	state->oldSlot->tts_tableOid = RelationGetRelid(rel);
++
++	startDatum = slot_getattr(state->oldSlot, startatt, &isnull);
++	if (isnull)
++		elog(ERROR, "system versioning ROW START column is null");
++	oldStart = DatumGetTimestampTz(startDatum);
++
++	if (oldStart > txTs)
++		ereport(ERROR,
++				(errcode(ERRCODE_DATA_EXCEPTION),
++				 errmsg("row was created in the future")));
++
++	*oldStartOut = oldStart;
++	*txTsOut = txTs;
++	{
++		Datum		xminDatum = slot_getsysattr(state->oldSlot,
++										   MinTransactionIdAttributeNumber,
++										   &isnull);
++
++		if (isnull)
++			elog(ERROR, "could not obtain tuple xmin");
++		*oldXminOut = DatumGetTransactionId(xminDatum);
++	}
++	return state;
++}
++
++/*
++ * SysVerArchiveOldTuple
++ *		Insert the superseded tuple into the companion history table if needed.
++ */
++static void
++SysVerArchiveOldTuple(SysVerExecState *state, Relation rel, EState *estate,
++					  TimestampTz oldStart, TransactionId oldXmin,
++					  TimestampTz txTs)
++{
++	TupleDesc	srcd = RelationGetDescr(rel);
++	TupleDesc	hdesc;
++	int			natts;
++	int			i;
++	AttrNumber	startatt = InvalidAttrNumber;
++	AttrNumber	endatt = InvalidAttrNumber;
++	Datum	   *values;
++	bool	   *nulls;
++	MemoryContext oldcontext;
++	HeapTuple	htuple;
++	TupleTableSlot *hslot;
++
++	/* Collapse changes within the same transaction */
++	if (oldStart == txTs && TransactionIdIsCurrentTransactionId(oldXmin))
++		return;
++
++	hdesc = RelationGetDescr(state->histrel);
++	natts = hdesc->natts;
++	if (natts != srcd->natts)
++		elog(ERROR, "history table does not match main table");
++
++	for (i = 0; i < srcd->natts; i++)
++	{
++		Form_pg_attribute attr = TupleDescAttr(srcd, i);
++
++		if (attr->attgenerated == ATTRIBUTE_GENERATED_ROW_START)
++			startatt = attr->attnum;
++		else if (attr->attgenerated == ATTRIBUTE_GENERATED_ROW_END)
++			endatt = attr->attnum;
++	}
++	if (startatt == InvalidAttrNumber || endatt == InvalidAttrNumber)
++		elog(ERROR, "system-versioned relation lacks period columns");
++
++	oldcontext = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
++	slot_getallattrs(state->oldSlot);
++	values = (Datum *) palloc(sizeof(Datum) * natts);
++	nulls = (bool *) palloc(sizeof(bool) * natts);
++
++	for (i = 0; i < natts; i++)
++	{
++		Form_pg_attribute sattr = TupleDescAttr(srcd, i);
++		Form_pg_attribute hattr = TupleDescAttr(hdesc, i);
++
++		if (sattr->attisdropped || hattr->attisdropped)
++		{
++			nulls[i] = true;
++			values[i] = (Datum) 0;
++		}
++		else if (i + 1 == startatt)
++		{
++			values[i] = TimestampTzGetDatum(oldStart);
++			nulls[i] = false;
++		}
++		else if (i + 1 == endatt)
++		{
++			values[i] = TimestampTzGetDatum(txTs);
++			nulls[i] = false;
++		}
++		else if (state->oldSlot->tts_isnull[i])
++		{
++			nulls[i] = true;
++			values[i] = (Datum) 0;
++		}
++		else
++		{
++			Datum		d = state->oldSlot->tts_values[i];
++
++			if (hattr->attlen == -1)
++				d = PointerGetDatum(detoast_attr((struct varlena *) DatumGetPointer(d)));
++			values[i] = d;
++			nulls[i] = false;
++		}
++	}
++
++	htuple = heap_form_tuple(hdesc, values, nulls);
++	hslot = state->histSlot;
++	ExecClearTuple(hslot);
++	ExecForceStoreHeapTuple(htuple, hslot, false);
++	hslot->tts_tableOid = state->histoid;
++	table_tuple_insert(state->histrel, hslot, estate->es_output_cid, 0, NULL);
++	ExecInsertIndexTuples(&state->histri, hslot, estate,
++						  false, false, NULL, NIL, false);
++	ExecClearTuple(hslot);
++	MemoryContextSwitchTo(oldcontext);
++}
++
+ /*
+  * ExecInitInsertProjection
+  *		Do one-time initialization of projection data for INSERT tuples.
+@@ -842,6 +1121,8 @@ ExecInsert(ModifyTableContext *context,
+ 			return NULL;		/* "do nothing" */
+ 	}
+ 
++	ExecStampSystemTime(resultRelationDesc, slot, estate);
++
+ 	/* INSTEAD OF ROW INSERT Triggers */
+ 	if (resultRelInfo->ri_TrigDesc &&
+ 		resultRelInfo->ri_TrigDesc->trig_insert_instead_row)
+@@ -1389,14 +1670,29 @@ ExecDeleteAct(ModifyTableContext *context, ResultRelInfo *resultRelInfo,
+ 			  ItemPointer tupleid, bool changingPart)
+ {
+ 	EState	   *estate = context->estate;
++	Relation	rel = resultRelInfo->ri_RelationDesc;
++	TimestampTz oldStart = 0;
++	TimestampTz txTs = 0;
++	TransactionId oldXmin = InvalidTransactionId;
++	SysVerExecState *svstate;
++	TM_Result	result;
+ 
+-	return table_tuple_delete(resultRelInfo->ri_RelationDesc, tupleid,
+-							  estate->es_output_cid,
+-							  estate->es_snapshot,
+-							  estate->es_crosscheck_snapshot,
+-							  true /* wait for commit */ ,
+-							  &context->tmfd,
+-							  changingPart);
++	svstate = SysVerCaptureOldTuple(resultRelInfo, rel, tupleid, estate,
++									&oldStart, &oldXmin, &txTs);
++
++	result = table_tuple_delete(rel, tupleid,
++								estate->es_output_cid,
++								estate->es_snapshot,
++								estate->es_crosscheck_snapshot,
++								true /* wait for commit */ ,
++								&context->tmfd,
++								changingPart);
++
++	if (result == TM_Ok && svstate != NULL)
++		SysVerArchiveOldTuple(svstate, rel, estate,
++							  oldStart, oldXmin, txTs);
++
++	return result;
+ }
+ 
+ /*
+@@ -1985,6 +2281,8 @@ ExecUpdatePrepareSlot(ResultRelInfo *resultRelInfo,
+ 	 */
+ 	slot->tts_tableOid = RelationGetRelid(resultRelationDesc);
+ 
++	ExecStampSystemTime(resultRelationDesc, slot, estate);
++
+ 	/*
+ 	 * Compute stored generated columns
+ 	 */
+@@ -2134,22 +2432,37 @@ lreplace:
+ 	if (resultRelationDesc->rd_att->constr)
+ 		ExecConstraints(resultRelInfo, slot, estate);
+ 
+-	/*
+-	 * replace the heap tuple
+-	 *
+-	 * Note: if es_crosscheck_snapshot isn't InvalidSnapshot, we check that
+-	 * the row to be updated is visible to that snapshot, and throw a
+-	 * can't-serialize error if not. This is a special-case behavior needed
+-	 * for referential integrity updates in transaction-snapshot mode
+-	 * transactions.
+-	 */
+-	result = table_tuple_update(resultRelationDesc, tupleid, slot,
+-								estate->es_output_cid,
+-								estate->es_snapshot,
+-								estate->es_crosscheck_snapshot,
+-								true /* wait for commit */ ,
+-								&context->tmfd, &updateCxt->lockmode,
+-								&updateCxt->updateIndexes);
++	{
++		TimestampTz oldStart = 0;
++		TimestampTz txTs = 0;
++		TransactionId oldXmin = InvalidTransactionId;
++		SysVerExecState *svstate;
++
++		svstate = SysVerCaptureOldTuple(resultRelInfo, resultRelationDesc,
++										tupleid, estate,
++										&oldStart, &oldXmin, &txTs);
++
++		/*
++		 * replace the heap tuple
++		 *
++		 * Note: if es_crosscheck_snapshot isn't InvalidSnapshot, we check that
++		 * the row to be updated is visible to that snapshot, and throw a
++		 * can't-serialize error if not. This is a special-case behavior needed
++		 * for referential integrity updates in transaction-snapshot mode
++		 * transactions.
++		 */
++		result = table_tuple_update(resultRelationDesc, tupleid, slot,
++									estate->es_output_cid,
++									estate->es_snapshot,
++									estate->es_crosscheck_snapshot,
++									true /* wait for commit */ ,
++									&context->tmfd, &updateCxt->lockmode,
++									&updateCxt->updateIndexes);
++
++		if (result == TM_Ok && svstate != NULL)
++			SysVerArchiveOldTuple(svstate, resultRelationDesc, estate,
++								  oldStart, oldXmin, txTs);
++	}
+ 
+ 	return result;
+ }
+@@ -5035,6 +5348,8 @@ ExecEndModifyTable(ModifyTableState *node)
+ 			resultRelInfo->ri_FdwRoutine->EndForeignModify(node->ps.state,
+ 														   resultRelInfo);
+ 
++		CleanupSysVerExecState(resultRelInfo);
++
+ 		/*
+ 		 * Cleanup the initialized batch slots. This only matters for FDWs
+ 		 * with batching, but the other cases will have ri_NumSlotsInitialized
+diff --git a/src/backend/nodes/nodeFuncs.c b/src/backend/nodes/nodeFuncs.c
+index 7782ee3..cf4f8b0 100644
+--- a/src/backend/nodes/nodeFuncs.c
++++ b/src/backend/nodes/nodeFuncs.c
+@@ -2826,6 +2826,10 @@ range_table_entry_walker_impl(RangeTblEntry *rte,
+ 		case RTE_RELATION:
+ 			if (WALK(rte->tablesample))
+ 				return true;
++			if (WALK(rte->sysver_start))
++				return true;
++			if (WALK(rte->sysver_end))
++				return true;
+ 			break;
+ 		case RTE_SUBQUERY:
+ 			if (!(flags & QTW_IGNORE_RT_SUBQUERIES))
+@@ -3857,6 +3861,8 @@ range_table_mutator_impl(List *rtable,
+ 			case RTE_RELATION:
+ 				MUTATE(newrte->tablesample, rte->tablesample,
+ 					   TableSampleClause *);
++				MUTATE(newrte->sysver_start, rte->sysver_start, Node *);
++				MUTATE(newrte->sysver_end, rte->sysver_end, Node *);
+ 				/* we don't bother to copy eref, aliases, etc; OK? */
+ 				break;
+ 			case RTE_SUBQUERY:
+diff --git a/src/backend/nodes/outfuncs.c b/src/backend/nodes/outfuncs.c
+index 3337b77..45e287d 100644
+--- a/src/backend/nodes/outfuncs.c
++++ b/src/backend/nodes/outfuncs.c
+@@ -510,6 +510,9 @@ _outRangeTblEntry(StringInfo str, const RangeTblEntry *node)
+ 			WRITE_INT_FIELD(rellockmode);
+ 			WRITE_UINT_FIELD(perminfoindex);
+ 			WRITE_NODE_FIELD(tablesample);
++			WRITE_ENUM_FIELD(sysver_type, TemporalType);
++			WRITE_NODE_FIELD(sysver_start);
++			WRITE_NODE_FIELD(sysver_end);
+ 			break;
+ 		case RTE_SUBQUERY:
+ 			WRITE_NODE_FIELD(subquery);
+diff --git a/src/backend/nodes/readfuncs.c b/src/backend/nodes/readfuncs.c
+index c4d01a4..730cd62 100644
+--- a/src/backend/nodes/readfuncs.c
++++ b/src/backend/nodes/readfuncs.c
+@@ -361,6 +361,9 @@ _readRangeTblEntry(void)
+ 			READ_INT_FIELD(rellockmode);
+ 			READ_UINT_FIELD(perminfoindex);
+ 			READ_NODE_FIELD(tablesample);
++			READ_ENUM_FIELD(sysver_type, TemporalType);
++			READ_NODE_FIELD(sysver_start);
++			READ_NODE_FIELD(sysver_end);
+ 			break;
+ 		case RTE_SUBQUERY:
+ 			READ_NODE_FIELD(subquery);
+diff --git a/src/backend/optimizer/util/relnode.c b/src/backend/optimizer/util/relnode.c
+index 926e211..2f292c1 100644
+--- a/src/backend/optimizer/util/relnode.c
++++ b/src/backend/optimizer/util/relnode.c
+@@ -250,17 +250,20 @@ build_simple_rel(PlannerInfo *root, int relid, RelOptInfo *parent)
+ 		 * parent's, which normally has one. The exceptional case is that the
+ 		 * parent is a subquery, in which case the otherrel will have its own.
+ 		 */
+-		if (rel->reloptkind == RELOPT_BASEREL ||
+-			(rel->reloptkind == RELOPT_OTHER_MEMBER_REL &&
+-			 parent->rtekind == RTE_SUBQUERY))
++		if ((rel->reloptkind == RELOPT_BASEREL ||
++			 (rel->reloptkind == RELOPT_OTHER_MEMBER_REL &&
++			  parent->rtekind == RTE_SUBQUERY)) &&
++			rte->perminfoindex != 0)
+ 		{
+ 			RTEPermissionInfo *perminfo;
+ 
+ 			perminfo = getRTEPermissionInfo(root->parse->rteperminfos, rte);
+ 			rel->userid = perminfo->checkAsUser;
+ 		}
+-		else
++		else if (parent != NULL)
+ 			rel->userid = parent->userid;
++		else
++			rel->userid = InvalidOid;
+ 	}
+ 	else
+ 		rel->userid = InvalidOid;
+diff --git a/src/backend/parser/analyze.c b/src/backend/parser/analyze.c
+index 6b98f30..207f681 100644
+--- a/src/backend/parser/analyze.c
++++ b/src/backend/parser/analyze.c
+@@ -3317,6 +3317,18 @@ transformLockingClause(ParseState *pstate, Query *qry, LockingClause *lc,
+ 
+ 	CheckSelectLocking(qry, lc->strength);
+ 
++	foreach(rt, qry->rtable)
++	{
++		RangeTblEntry *rte = (RangeTblEntry *) lfirst(rt);
++
++		if (rte->rtekind == RTE_RELATION &&
++			rte->sysver_type != SYSVER_NONE)
++			ereport(ERROR,
++					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++					 errmsg("%s is not allowed with FOR SYSTEM_TIME",
++							LCS_asString(lc->strength))));
++	}
++
+ 	/* make a clause we can pass down to subqueries to select all rels */
+ 	allrels = makeNode(LockingClause);
+ 	allrels->lockedRels = NIL;	/* indicates all rels */
+diff --git a/src/backend/parser/gram.y b/src/backend/parser/gram.y
+index f230c5f..dfbebd1 100644
+--- a/src/backend/parser/gram.y
++++ b/src/backend/parser/gram.y
+@@ -151,6 +151,14 @@ typedef struct KeyActions
+ 	KeyAction *deleteAction;
+ } KeyActions;
+ 
++/* Private struct for the result of temporal_clause production */
++typedef struct SysVerClause
++{
++	TemporalType type;
++	Node	   *start;
++	Node	   *end;
++} SysVerClause;
++
+ /* ConstraintAttributeSpec yields an integer bitmask of these flags: */
+ #define CAS_NOT_DEFERRABLE			0x01
+ #define CAS_DEFERRABLE				0x02
+@@ -216,6 +224,8 @@ static PartitionStrategy parsePartitionStrategy(char *strategy);
+ static void preprocess_pubobj_list(List *pubobjspec_list,
+ 								   core_yyscan_t yyscanner);
+ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
++static SysVerClause *makeSysVerClause(TemporalType type, Node *start, Node *end);
++static bool extractSystemVersioning(List **options);
+ 
+ %}
+ 
+@@ -278,6 +288,7 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
+ 	MergeWhenClause *mergewhen;
+ 	struct KeyActions *keyactions;
+ 	struct KeyAction *keyaction;
++	struct SysVerClause *sysver;
+ }
+ 
+ %type <node>	stmt toplevel_stmt schema_stmt routine_body_stmt
+@@ -456,6 +467,9 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
+ 				vacuum_relation_list opt_vacuum_relation_list
+ 				drop_option_list pub_obj_list
+ 
++%type <sysver>	temporal_clause
++%type <list>	OptTableWith
++%type <boolean>	OptSystemVersioning
+ %type <node>	opt_routine_body
+ %type <groupclause> group_clause
+ %type <list>	group_by_list
+@@ -542,7 +556,8 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
+ %type <ival>	sub_type opt_materialized
+ %type <node>	NumericOnly
+ %type <list>	NumericOnly_list
+-%type <alias>	alias_clause opt_alias_clause opt_alias_clause_for_join_using
++%type <alias>	alias_clause opt_alias_clause temporal_alias_clause opt_alias_clause_for_join_using
++%type <str>	temporal_bare_alias_name
+ %type <list>	func_alias_clause
+ %type <sortby>	sortby
+ %type <ielem>	index_elem index_elem_options
+@@ -760,7 +775,7 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
+ 	ORDER ORDINALITY OTHERS OUT_P OUTER_P
+ 	OVER OVERLAPS OVERLAY OVERRIDING OWNED OWNER
+ 
+-	PARALLEL PARAMETER PARSER PARTIAL PARTITION PASSING PASSWORD PATH
++	PARALLEL PARAMETER PARSER PARTIAL PARTITION PASSING PASSWORD PATH PERIOD
+ 	PLACING PLAN PLANS POLICY
+ 	POSITION PRECEDING PRECISION PRESERVE PREPARE PREPARED PRIMARY
+ 	PRIOR PRIVILEGES PROCEDURAL PROCEDURE PROCEDURES PROGRAM PUBLICATION
+@@ -777,7 +792,7 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
+ 	SERIALIZABLE SERVER SESSION SESSION_USER SET SETS SETOF SHARE SHOW
+ 	SIMILAR SIMPLE SKIP SMALLINT SNAPSHOT SOME SOURCE SQL_P STABLE STANDALONE_P
+ 	START STATEMENT STATISTICS STDIN STDOUT STORAGE STORED STRICT_P STRING_P STRIP_P
+-	SUBSCRIPTION SUBSTRING SUPPORT SYMMETRIC SYSID SYSTEM_P SYSTEM_USER
++	SUBSCRIPTION SUBSTRING SUPPORT SYMMETRIC SYSID SYSTEM_P SYSTEM_TIME SYSTEM_USER
+ 
+ 	TABLE TABLES TABLESAMPLE TABLESPACE TARGET TEMP TEMPLATE TEMPORARY TEXT_P THEN
+ 	TIES TIME TIMESTAMP TO TRAILING TRANSACTION TRANSFORM
+@@ -788,7 +803,7 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
+ 	UNLISTEN UNLOGGED UNTIL UPDATE USER USING
+ 
+ 	VACUUM VALID VALIDATE VALIDATOR VALUE_P VALUES VARCHAR VARIADIC VARYING
+-	VERBOSE VERSION_P VIEW VIEWS VOLATILE
++	VERBOSE VERSION_P VERSIONING VIEW VIEWS VOLATILE
+ 
+ 	WHEN WHERE WHITESPACE_P WINDOW WITH WITHIN WITHOUT WORK WRAPPER WRITE
+ 
+@@ -810,7 +825,7 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
+  * FORMAT_LA, NULLS_LA, WITH_LA, and WITHOUT_LA are needed to make the grammar
+  * LALR(1).
+  */
+-%token		FORMAT_LA NOT_LA NULLS_LA WITH_LA WITHOUT_LA
++%token		FORMAT_LA NOT_LA NULLS_LA WITH_LA WITHOUT_LA FOR_SYSTEM_TIME
+ 
+ /*
+  * The grammar likewise thinks these tokens are keywords, but they are never
+@@ -829,6 +844,8 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
+ /* Precedence: lowest to highest */
+ %left		UNION EXCEPT
+ %left		INTERSECT
++%nonassoc	INTERVAL_FIELD
++%nonassoc	TO
+ %left		OR
+ %left		AND
+ %right		NOT
+@@ -3566,7 +3583,7 @@ copy_generic_opt_arg_list_item:
+  *****************************************************************************/
+ 
+ CreateStmt:	CREATE OptTemp TABLE qualified_name '(' OptTableElementList ')'
+-			OptInherit OptPartitionSpec table_access_method_clause OptWith
++			OptInherit OptPartitionSpec table_access_method_clause OptTableWith
+ 			OnCommitOption OptTableSpace
+ 				{
+ 					CreateStmt *n = makeNode(CreateStmt);
+@@ -3580,6 +3597,7 @@ CreateStmt:	CREATE OptTemp TABLE qualified_name '(' OptTableElementList ')'
+ 					n->constraints = NIL;
+ 					n->accessMethod = $10;
+ 					n->options = $11;
++					n->system_versioning = extractSystemVersioning(&n->options);
+ 					n->oncommit = $12;
+ 					n->tablespacename = $13;
+ 					n->if_not_exists = false;
+@@ -3587,7 +3605,7 @@ CreateStmt:	CREATE OptTemp TABLE qualified_name '(' OptTableElementList ')'
+ 				}
+ 		| CREATE OptTemp TABLE IF_P NOT EXISTS qualified_name '('
+ 			OptTableElementList ')' OptInherit OptPartitionSpec table_access_method_clause
+-			OptWith OnCommitOption OptTableSpace
++			OptTableWith OnCommitOption OptTableSpace
+ 				{
+ 					CreateStmt *n = makeNode(CreateStmt);
+ 
+@@ -3600,6 +3618,7 @@ CreateStmt:	CREATE OptTemp TABLE qualified_name '(' OptTableElementList ')'
+ 					n->constraints = NIL;
+ 					n->accessMethod = $13;
+ 					n->options = $14;
++					n->system_versioning = extractSystemVersioning(&n->options);
+ 					n->oncommit = $15;
+ 					n->tablespacename = $16;
+ 					n->if_not_exists = true;
+@@ -3607,7 +3626,7 @@ CreateStmt:	CREATE OptTemp TABLE qualified_name '(' OptTableElementList ')'
+ 				}
+ 		| CREATE OptTemp TABLE qualified_name OF any_name
+ 			OptTypedTableElementList OptPartitionSpec table_access_method_clause
+-			OptWith OnCommitOption OptTableSpace
++			OptTableWith OnCommitOption OptTableSpace
+ 				{
+ 					CreateStmt *n = makeNode(CreateStmt);
+ 
+@@ -3621,6 +3640,7 @@ CreateStmt:	CREATE OptTemp TABLE qualified_name '(' OptTableElementList ')'
+ 					n->constraints = NIL;
+ 					n->accessMethod = $9;
+ 					n->options = $10;
++					n->system_versioning = extractSystemVersioning(&n->options);
+ 					n->oncommit = $11;
+ 					n->tablespacename = $12;
+ 					n->if_not_exists = false;
+@@ -3628,7 +3648,7 @@ CreateStmt:	CREATE OptTemp TABLE qualified_name '(' OptTableElementList ')'
+ 				}
+ 		| CREATE OptTemp TABLE IF_P NOT EXISTS qualified_name OF any_name
+ 			OptTypedTableElementList OptPartitionSpec table_access_method_clause
+-			OptWith OnCommitOption OptTableSpace
++			OptTableWith OnCommitOption OptTableSpace
+ 				{
+ 					CreateStmt *n = makeNode(CreateStmt);
+ 
+@@ -3642,6 +3662,7 @@ CreateStmt:	CREATE OptTemp TABLE qualified_name '(' OptTableElementList ')'
+ 					n->constraints = NIL;
+ 					n->accessMethod = $12;
+ 					n->options = $13;
++					n->system_versioning = extractSystemVersioning(&n->options);
+ 					n->oncommit = $14;
+ 					n->tablespacename = $15;
+ 					n->if_not_exists = true;
+@@ -3649,7 +3670,7 @@ CreateStmt:	CREATE OptTemp TABLE qualified_name '(' OptTableElementList ')'
+ 				}
+ 		| CREATE OptTemp TABLE qualified_name PARTITION OF qualified_name
+ 			OptTypedTableElementList PartitionBoundSpec OptPartitionSpec
+-			table_access_method_clause OptWith OnCommitOption OptTableSpace
++			table_access_method_clause OptTableWith OnCommitOption OptTableSpace
+ 				{
+ 					CreateStmt *n = makeNode(CreateStmt);
+ 
+@@ -3663,6 +3684,7 @@ CreateStmt:	CREATE OptTemp TABLE qualified_name '(' OptTableElementList ')'
+ 					n->constraints = NIL;
+ 					n->accessMethod = $11;
+ 					n->options = $12;
++					n->system_versioning = extractSystemVersioning(&n->options);
+ 					n->oncommit = $13;
+ 					n->tablespacename = $14;
+ 					n->if_not_exists = false;
+@@ -3670,7 +3692,7 @@ CreateStmt:	CREATE OptTemp TABLE qualified_name '(' OptTableElementList ')'
+ 				}
+ 		| CREATE OptTemp TABLE IF_P NOT EXISTS qualified_name PARTITION OF
+ 			qualified_name OptTypedTableElementList PartitionBoundSpec OptPartitionSpec
+-			table_access_method_clause OptWith OnCommitOption OptTableSpace
++			table_access_method_clause OptTableWith OnCommitOption OptTableSpace
+ 				{
+ 					CreateStmt *n = makeNode(CreateStmt);
+ 
+@@ -3684,6 +3706,7 @@ CreateStmt:	CREATE OptTemp TABLE qualified_name '(' OptTableElementList ')'
+ 					n->constraints = NIL;
+ 					n->accessMethod = $14;
+ 					n->options = $15;
++					n->system_versioning = extractSystemVersioning(&n->options);
+ 					n->oncommit = $16;
+ 					n->tablespacename = $17;
+ 					n->if_not_exists = true;
+@@ -3997,6 +4020,32 @@ ColConstraintElem:
+ 
+ 					$$ = (Node *) n;
+ 				}
++			| GENERATED generated_when AS ROW START
++				{
++					Constraint *n = makeNode(Constraint);
++
++					if ($2 != ATTRIBUTE_IDENTITY_ALWAYS)
++						ereport(ERROR,
++								(errcode(ERRCODE_SYNTAX_ERROR),
++								 errmsg("for a system versioning period column, GENERATED ALWAYS must be specified"),
++								 parser_errposition(@2)));
++					n->contype = CONSTR_ROW_START;
++					n->location = @1;
++					$$ = (Node *) n;
++				}
++			| GENERATED generated_when AS ROW END_P
++				{
++					Constraint *n = makeNode(Constraint);
++
++					if ($2 != ATTRIBUTE_IDENTITY_ALWAYS)
++						ereport(ERROR,
++								(errcode(ERRCODE_SYNTAX_ERROR),
++								 errmsg("for a system versioning period column, GENERATED ALWAYS must be specified"),
++								 parser_errposition(@2)));
++					n->contype = CONSTR_ROW_END;
++					n->location = @1;
++					$$ = (Node *) n;
++				}
+ 			| REFERENCES qualified_name opt_column_list key_match key_actions
+ 				{
+ 					Constraint *n = makeNode(Constraint);
+@@ -4127,7 +4176,16 @@ TableConstraint:
+ 		;
+ 
+ ConstraintElem:
+-			CHECK '(' a_expr ')' ConstraintAttributeSpec
++			PERIOD FOR_SYSTEM_TIME SYSTEM_TIME '(' ColId ',' ColId ')'
++				{
++					Constraint *n = makeNode(Constraint);
++
++					n->contype = CONSTR_PERIOD;
++					n->keys = list_make2(makeString($5), makeString($7));
++					n->location = @1;
++					$$ = (Node *) n;
++				}
++			| CHECK '(' a_expr ')' ConstraintAttributeSpec
+ 				{
+ 					Constraint *n = makeNode(Constraint);
+ 
+@@ -4557,6 +4615,33 @@ OptWith:
+ 			| /*EMPTY*/					{ $$ = NIL; }
+ 		;
+ 
++/* CREATE TABLE options plus optional WITH SYSTEM VERSIONING */
++OptTableWith:
++			WITH reloptions				{ $$ = $2; }
++			| WITH reloptions WITH SYSTEM_P VERSIONING
++				{
++					$$ = lappend($2, makeDefElem("system_versioning",
++												 (Node *) makeBoolean(true), @4));
++				}
++			| WITH SYSTEM_P VERSIONING
++				{
++					$$ = list_make1(makeDefElem("system_versioning",
++											 (Node *) makeBoolean(true), @2));
++				}
++			| WITHOUT OIDS					{ $$ = NIL; }
++			| WITHOUT OIDS WITH SYSTEM_P VERSIONING
++				{
++					$$ = list_make1(makeDefElem("system_versioning",
++											 (Node *) makeBoolean(true), @3));
++				}
++			| /*EMPTY*/					{ $$ = NIL; }
++		;
++
++OptSystemVersioning:
++			WITH SYSTEM_P VERSIONING	{ $$ = true; }
++			| /*EMPTY*/					{ $$ = false; }
++		;
++
+ OnCommitOption:  ON COMMIT DROP				{ $$ = ONCOMMIT_DROP; }
+ 			| ON COMMIT DELETE_P ROWS		{ $$ = ONCOMMIT_DELETE_ROWS; }
+ 			| ON COMMIT PRESERVE ROWS		{ $$ = ONCOMMIT_PRESERVE_ROWS; }
+@@ -5555,7 +5640,7 @@ AlterForeignServerStmt: ALTER SERVER name foreign_server_version alter_generic_o
+ CreateForeignTableStmt:
+ 		CREATE FOREIGN TABLE qualified_name
+ 			'(' OptTableElementList ')'
+-			OptInherit SERVER name create_generic_options
++			OptInherit SERVER name create_generic_options OptSystemVersioning
+ 				{
+ 					CreateForeignTableStmt *n = makeNode(CreateForeignTableStmt);
+ 
+@@ -5572,11 +5657,12 @@ CreateForeignTableStmt:
+ 					/* FDW-specific data */
+ 					n->servername = $10;
+ 					n->options = $11;
++					n->base.system_versioning = $12;
+ 					$$ = (Node *) n;
+ 				}
+ 		| CREATE FOREIGN TABLE IF_P NOT EXISTS qualified_name
+ 			'(' OptTableElementList ')'
+-			OptInherit SERVER name create_generic_options
++			OptInherit SERVER name create_generic_options OptSystemVersioning
+ 				{
+ 					CreateForeignTableStmt *n = makeNode(CreateForeignTableStmt);
+ 
+@@ -5593,11 +5679,12 @@ CreateForeignTableStmt:
+ 					/* FDW-specific data */
+ 					n->servername = $13;
+ 					n->options = $14;
++					n->base.system_versioning = $15;
+ 					$$ = (Node *) n;
+ 				}
+ 		| CREATE FOREIGN TABLE qualified_name
+ 			PARTITION OF qualified_name OptTypedTableElementList PartitionBoundSpec
+-			SERVER name create_generic_options
++			SERVER name create_generic_options OptSystemVersioning
+ 				{
+ 					CreateForeignTableStmt *n = makeNode(CreateForeignTableStmt);
+ 
+@@ -5615,11 +5702,12 @@ CreateForeignTableStmt:
+ 					/* FDW-specific data */
+ 					n->servername = $11;
+ 					n->options = $12;
++					n->base.system_versioning = $13;
+ 					$$ = (Node *) n;
+ 				}
+ 		| CREATE FOREIGN TABLE IF_P NOT EXISTS qualified_name
+ 			PARTITION OF qualified_name OptTypedTableElementList PartitionBoundSpec
+-			SERVER name create_generic_options
++			SERVER name create_generic_options OptSystemVersioning
+ 				{
+ 					CreateForeignTableStmt *n = makeNode(CreateForeignTableStmt);
+ 
+@@ -5637,6 +5725,7 @@ CreateForeignTableStmt:
+ 					/* FDW-specific data */
+ 					n->servername = $14;
+ 					n->options = $15;
++					n->base.system_versioning = $16;
+ 					$$ = (Node *) n;
+ 				}
+ 		;
+@@ -13440,6 +13529,25 @@ from_list:
+ 			| from_list ',' table_ref				{ $$ = lappend($1, $3); }
+ 		;
+ 
++temporal_clause:
++			AS OF a_expr
++				{
++					$$ = makeSysVerClause(SYSVER_AS_OF, $3, NULL);
++				}
++			| FROM a_expr TO a_expr
++				{
++					$$ = makeSysVerClause(SYSVER_FROM_TO, $2, $4);
++				}
++			| BETWEEN b_expr AND a_expr
++				{
++					$$ = makeSysVerClause(SYSVER_BETWEEN, $2, $4);
++				}
++			| ALL
++				{
++					$$ = makeSysVerClause(SYSVER_ALL, NULL, NULL);
++				}
++		;
++
+ /*
+  * table_ref is where an alias clause can be attached.
+  */
+@@ -13448,6 +13556,16 @@ table_ref:	relation_expr opt_alias_clause
+ 					$1->alias = $2;
+ 					$$ = (Node *) $1;
+ 				}
++			| relation_expr FOR_SYSTEM_TIME SYSTEM_TIME temporal_clause temporal_alias_clause
++				{
++					RangeVar   *rv = $1;
++
++					rv->sysver_type = $4->type;
++					rv->sysver_start = $4->start;
++					rv->sysver_end = $4->end;
++					rv->alias = $5;
++					$$ = (Node *) rv;
++				}
+ 			| relation_expr opt_alias_clause tablesample_clause
+ 				{
+ 					RangeTableSample *n = (RangeTableSample *) $3;
+@@ -13667,6 +13785,49 @@ alias_clause:
+ 				}
+ 		;
+ 
++/* Alias clause for temporal table references: bare alias restricted to
++ * BareColLabel to avoid grammar conflicts with temporal expressions. */
++temporal_bare_alias_name:
++			IDENT									{ $$ = $1; }
++			| PERIOD								{ $$ = pstrdup($1); }
++			| SYSTEM_TIME							{ $$ = pstrdup($1); }
++			| VERSIONING							{ $$ = pstrdup($1); }
++		;
++
++temporal_alias_clause:
++			AS ColId '(' name_list ')'
++				{
++					Alias	   *a = makeNode(Alias);
++
++					a->aliasname = $2;
++					a->colnames = $4;
++					$$ = a;
++				}
++			| AS ColId
++				{
++					Alias	   *a = makeNode(Alias);
++
++					a->aliasname = $2;
++					$$ = a;
++				}
++			| temporal_bare_alias_name '(' name_list ')'
++				{
++					Alias	   *a = makeNode(Alias);
++
++					a->aliasname = $1;
++					a->colnames = $3;
++					$$ = a;
++				}
++			| temporal_bare_alias_name
++				{
++					Alias	   *a = makeNode(Alias);
++
++					a->aliasname = $1;
++					$$ = a;
++				}
++			| /*EMPTY*/								{ $$ = NULL; }
++		;
++
+ opt_alias_clause: alias_clause						{ $$ = $1; }
+ 			| /*EMPTY*/								{ $$ = NULL; }
+ 		;
+@@ -14671,15 +14832,15 @@ opt_timezone:
+ 		;
+ 
+ opt_interval:
+-			YEAR_P
++			YEAR_P %prec INTERVAL_FIELD
+ 				{ $$ = list_make1(makeIntConst(INTERVAL_MASK(YEAR), @1)); }
+-			| MONTH_P
++			| MONTH_P %prec INTERVAL_FIELD
+ 				{ $$ = list_make1(makeIntConst(INTERVAL_MASK(MONTH), @1)); }
+-			| DAY_P
++			| DAY_P %prec INTERVAL_FIELD
+ 				{ $$ = list_make1(makeIntConst(INTERVAL_MASK(DAY), @1)); }
+-			| HOUR_P
++			| HOUR_P %prec INTERVAL_FIELD
+ 				{ $$ = list_make1(makeIntConst(INTERVAL_MASK(HOUR), @1)); }
+-			| MINUTE_P
++			| MINUTE_P %prec INTERVAL_FIELD
+ 				{ $$ = list_make1(makeIntConst(INTERVAL_MASK(MINUTE), @1)); }
+ 			| interval_second
+ 				{ $$ = $1; }
+@@ -17726,6 +17887,7 @@ unreserved_keyword:
+ 			| PASSING
+ 			| PASSWORD
+ 			| PATH
++			| PERIOD
+ 			| PLAN
+ 			| PLANS
+ 			| POLICY
+@@ -17808,6 +17970,7 @@ unreserved_keyword:
+ 			| SUPPORT
+ 			| SYSID
+ 			| SYSTEM_P
++			| SYSTEM_TIME
+ 			| TABLES
+ 			| TABLESPACE
+ 			| TARGET
+@@ -17840,6 +18003,7 @@ unreserved_keyword:
+ 			| VALUE_P
+ 			| VARYING
+ 			| VERSION_P
++			| VERSIONING
+ 			| VIEW
+ 			| VIEWS
+ 			| VOLATILE
+@@ -18350,6 +18514,7 @@ bare_label_keyword:
+ 			| PASSING
+ 			| PASSWORD
+ 			| PATH
++			| PERIOD
+ 			| PLACING
+ 			| PLAN
+ 			| PLANS
+@@ -18446,6 +18611,7 @@ bare_label_keyword:
+ 			| SYMMETRIC
+ 			| SYSID
+ 			| SYSTEM_P
++			| SYSTEM_TIME
+ 			| SYSTEM_USER
+ 			| TABLE
+ 			| TABLES
+@@ -18494,6 +18660,7 @@ bare_label_keyword:
+ 			| VARIADIC
+ 			| VERBOSE
+ 			| VERSION_P
++			| VERSIONING
+ 			| VIEW
+ 			| VIEWS
+ 			| VOLATILE
+@@ -19201,6 +19368,39 @@ makeRangeVarFromAnyName(List *names, int position, core_yyscan_t yyscanner)
+  * Convert a relation_name with name and namelist to a RangeVar using
+  * makeRangeVar.
+  */
++static SysVerClause *
++makeSysVerClause(TemporalType type, Node *start, Node *end)
++{
++	SysVerClause *n = (SysVerClause *) palloc(sizeof(SysVerClause));
++
++	n->type = type;
++	n->start = start;
++	n->end = end;
++	return n;
++}
++
++static bool
++extractSystemVersioning(List **options)
++{
++	ListCell   *lc;
++	List	   *newlist = NIL;
++	bool		found = false;
++
++	foreach(lc, *options)
++	{
++		DefElem    *def = (DefElem *) lfirst(lc);
++
++		if (strcmp(def->defname, "system_versioning") == 0)
++		{
++			found = true;
++			continue;
++		}
++		newlist = lappend(newlist, def);
++	}
++	*options = newlist;
++	return found;
++}
++
+ static RangeVar *
+ makeRangeVarFromQualifiedName(char *name, List *namelist, int location,
+ 							  core_yyscan_t yyscanner)
+diff --git a/src/backend/parser/parse_clause.c b/src/backend/parser/parse_clause.c
+index 8118036..7a13784 100644
+--- a/src/backend/parser/parse_clause.c
++++ b/src/backend/parser/parse_clause.c
+@@ -20,6 +20,7 @@
+ #include "access/table.h"
+ #include "access/tsmapi.h"
+ #include "catalog/catalog.h"
++#include "catalog/heap.h"
+ #include "catalog/pg_am.h"
+ #include "catalog/pg_amproc.h"
+ #include "catalog/pg_constraint.h"
+@@ -61,6 +62,8 @@ static Node *transformJoinUsingClause(ParseState *pstate,
+ static Node *transformJoinOnClause(ParseState *pstate, JoinExpr *j,
+ 								   List *namespace);
+ static ParseNamespaceItem *transformTableEntry(ParseState *pstate, RangeVar *r);
++static Node *transformSysVerExpr(ParseState *pstate, Node *raw, const char *name);
++static bool sysver_expr_check_walker(Node *node, void *context);
+ static ParseNamespaceItem *transformRangeSubselect(ParseState *pstate,
+ 												   RangeSubselect *r);
+ static ParseNamespaceItem *transformRangeFunction(ParseState *pstate,
+@@ -207,6 +210,12 @@ setTargetTable(ParseState *pstate, RangeVar *relation,
+ 	pstate->p_target_relation = parserOpenTable(pstate, relation,
+ 												RowExclusiveLock);
+ 
++	if (pstate->p_target_relation->rd_rel->relishistory)
++		ereport(ERROR,
++				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
++				 errmsg("cannot modify system versioning history table \"%s\"",
++						RelationGetRelationName(pstate->p_target_relation))));
++
+ 	/*
+ 	 * Now build an RTE and a ParseNamespaceItem.
+ 	 */
+@@ -393,11 +402,174 @@ transformJoinOnClause(ParseState *pstate, JoinExpr *j, List *namespace)
+ /*
+  * transformTableEntry --- transform a RangeVar (simple relation reference)
+  */
++typedef struct SysVerExprCheckContext
++{
++	bool		found_var;
++	bool		found_agg;
++	bool		found_window;
++	bool		found_srf;
++} SysVerExprCheckContext;
++
++static bool
++sysver_expr_check_walker(Node *node, void *context)
++{
++	SysVerExprCheckContext *ctx = (SysVerExprCheckContext *) context;
++
++	if (node == NULL)
++		return false;
++
++	if (IsA(node, Var))
++	{
++		Var		   *var = (Var *) node;
++
++		if (var->varlevelsup == 0)
++			ctx->found_var = true;
++		return false;
++	}
++	if (IsA(node, Aggref) || IsA(node, GroupingFunc))
++	{
++		ctx->found_agg = true;
++		return false;
++	}
++	if (IsA(node, WindowFunc))
++	{
++		ctx->found_window = true;
++		return false;
++	}
++	if (IsA(node, FuncExpr) && ((FuncExpr *) node)->funcretset)
++	{
++		ctx->found_srf = true;
++		return false;
++	}
++	if (IsA(node, OpExpr) && ((OpExpr *) node)->opretset)
++	{
++		ctx->found_srf = true;
++		return false;
++	}
++	if (IsA(node, SubLink))
++	{
++		SubLink    *sublink = (SubLink *) node;
++
++		if (sublink->testexpr &&
++			sysver_expr_check_walker(sublink->testexpr, context))
++			return true;
++		if (sublink->subselect && IsA(sublink->subselect, Query))
++		{
++			Query	   *qtree = (Query *) sublink->subselect;
++
++			if (contain_vars_of_level((Node *) qtree, 1))
++				ctx->found_var = true;
++		}
++		return false;
++	}
++	return expression_tree_walker(node, sysver_expr_check_walker, context);
++}
++
++static Node *
++transformSysVerExpr(ParseState *pstate, Node *raw, const char *name)
++{
++	Node	   *expr;
++	SysVerExprCheckContext ctx;
++	ParseExprKind save_expr_kind;
++
++	if (raw == NULL)
++		return NULL;
++
++	save_expr_kind = pstate->p_expr_kind;
++	pstate->p_expr_kind = EXPR_KIND_OTHER;
++	expr = transformExpr(pstate, raw, EXPR_KIND_OTHER);
++	pstate->p_expr_kind = save_expr_kind;
++
++	memset(&ctx, 0, sizeof(ctx));
++	(void) sysver_expr_check_walker(expr, &ctx);
++
++	if (ctx.found_var)
++		ereport(ERROR,
++				(errcode(ERRCODE_INVALID_COLUMN_REFERENCE),
++				 errmsg("column references are not allowed in FOR SYSTEM_TIME %s", name)));
++	if (ctx.found_agg)
++		ereport(ERROR,
++				(errcode(ERRCODE_GROUPING_ERROR),
++				 errmsg("aggregate functions are not allowed in FOR SYSTEM_TIME %s", name)));
++	if (ctx.found_window)
++		ereport(ERROR,
++				(errcode(ERRCODE_WINDOWING_ERROR),
++				 errmsg("window functions are not allowed in FOR SYSTEM_TIME %s", name)));
++	if (ctx.found_srf)
++		ereport(ERROR,
++				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++				 errmsg("set-returning functions are not allowed in FOR SYSTEM_TIME %s", name)));
++	if (contain_volatile_functions(expr))
++		ereport(ERROR,
++				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
++				 errmsg("VOLATILE functions are not allowed in FOR SYSTEM_TIME %s", name)));
++
++	expr = coerce_to_specific_type(pstate, expr, TIMESTAMPTZOID,
++									"FOR SYSTEM_TIME");
++	return expr;
++}
++
+ static ParseNamespaceItem *
+ transformTableEntry(ParseState *pstate, RangeVar *r)
+ {
++	ParseNamespaceItem *nsitem;
++	RangeTblEntry *rte;
++
+ 	/* addRangeTableEntry does all the work */
+-	return addRangeTableEntry(pstate, r, r->alias, r->inh, true);
++	nsitem = addRangeTableEntry(pstate, r, r->alias, r->inh, true);
++	rte = nsitem->p_rte;
++
++	if (r->sysver_type != SYSVER_NONE)
++	{
++		List	   *save_namespace;
++
++		if (rte->relkind == RELKIND_VIEW || rte->relkind == RELKIND_MATVIEW)
++			ereport(ERROR,
++					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++					 errmsg("FOR SYSTEM_TIME is not supported on views")));
++		if (IsHistoryRelation(rte->relid))
++			ereport(ERROR,
++					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
++					 errmsg("FOR SYSTEM_TIME cannot be used on a history table")));
++		if (rte->relkind != RELKIND_RELATION ||
++			!OidIsValid(GetRelationHistoryId(rte->relid)))
++			ereport(ERROR,
++					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
++					 errmsg("relation \"%s\" is not system-versioned",
++							r->relname)));
++
++		rte->sysver_type = r->sysver_type;
++
++		/*
++		 * Make the relation's columns visible while transforming temporal bound
++		 * expressions, so that column references are resolved to Vars and then
++		 * rejected with the required error code.
++		 */
++		save_namespace = pstate->p_namespace;
++		pstate->p_namespace = lcons(nsitem, save_namespace);
++
++		switch (r->sysver_type)
++		{
++			case SYSVER_AS_OF:
++				rte->sysver_start = transformSysVerExpr(pstate, r->sysver_start, "AS OF");
++				break;
++			case SYSVER_FROM_TO:
++				rte->sysver_start = transformSysVerExpr(pstate, r->sysver_start, "FROM");
++				rte->sysver_end = transformSysVerExpr(pstate, r->sysver_end, "TO");
++				break;
++			case SYSVER_BETWEEN:
++				rte->sysver_start = transformSysVerExpr(pstate, r->sysver_start, "BETWEEN");
++				rte->sysver_end = transformSysVerExpr(pstate, r->sysver_end, "AND");
++				break;
++			case SYSVER_ALL:
++				break;
++			default:
++				break;
++		}
++		pstate->p_namespace = save_namespace;
++	}
++
++	return nsitem;
+ }
+ 
+ /*
+diff --git a/src/backend/parser/parse_utilcmd.c b/src/backend/parser/parse_utilcmd.c
+index 6165472..bd48c83 100644
+--- a/src/backend/parser/parse_utilcmd.c
++++ b/src/backend/parser/parse_utilcmd.c
+@@ -33,6 +33,7 @@
+ #include "catalog/index.h"
+ #include "catalog/namespace.h"
+ #include "catalog/pg_am.h"
++#include "catalog/pg_attribute.h"
+ #include "catalog/pg_collation.h"
+ #include "catalog/pg_constraint.h"
+ #include "catalog/pg_opclass.h"
+@@ -92,6 +93,8 @@ typedef struct
+ 	bool		ispartitioned;	/* true if table is partitioned */
+ 	PartitionBoundSpec *partbound;	/* transformed FOR VALUES */
+ 	bool		ofType;			/* true if statement contains OF typename */
++	List	   *periodConstraints; /* CONSTR_PERIOD constraints */
++	bool		system_versioning; /* CREATE TABLE ... WITH SYSTEM VERSIONING */
+ } CreateStmtContext;
+ 
+ /* State shared by transformCreateSchemaStmtElements and its subroutines */
+@@ -249,6 +252,8 @@ transformCreateStmt(CreateStmt *stmt, const char *queryString)
+ 	cxt.ispartitioned = stmt->partspec != NULL;
+ 	cxt.partbound = stmt->partbound;
+ 	cxt.ofType = (stmt->ofTypename != NULL);
++	cxt.periodConstraints = NIL;
++	cxt.system_versioning = stmt->system_versioning;
+ 
+ 	Assert(!stmt->ofTypename || !stmt->inhRelations);	/* grammar enforces */
+ 
+@@ -292,6 +297,100 @@ transformCreateStmt(CreateStmt *stmt, const char *queryString)
+ 		}
+ 	}
+ 
++	/* Validate system-versioning CREATE TABLE definition */
++	if (cxt.system_versioning &&
++		(cxt.isforeign || stmt->partspec != NULL ||
++		 stmt->inhRelations != NIL || stmt->ofTypename != NULL))
++		ereport(ERROR,
++				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++				 errmsg("system-versioned tables are not supported for partitioned, inherited, typed, or foreign tables")));
++
++	if (list_length(cxt.periodConstraints) > 1)
++		ereport(ERROR,
++				(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
++				 errmsg("multiple PERIOD FOR SYSTEM_TIME definitions are not allowed")));
++	if (cxt.system_versioning && cxt.periodConstraints == NIL)
++		ereport(ERROR,
++				(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
++				 errmsg("WITH SYSTEM VERSIONING requires a PERIOD FOR SYSTEM_TIME definition")));
++	if (!cxt.system_versioning && cxt.periodConstraints != NIL)
++		ereport(ERROR,
++				(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
++				 errmsg("PERIOD FOR SYSTEM_TIME requires WITH SYSTEM VERSIONING")));
++
++	{
++		ColumnDef  *start_col = NULL;
++		ColumnDef  *end_col = NULL;
++		ListCell   *lc;
++
++		foreach(lc, cxt.columns)
++		{
++			ColumnDef  *col = lfirst_node(ColumnDef, lc);
++
++			if (col->generated == ATTRIBUTE_GENERATED_ROW_START)
++			{
++				if (start_col != NULL)
++					ereport(ERROR,
++							(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
++							 errmsg("multiple GENERATED ALWAYS AS ROW START columns are not allowed")));
++				start_col = col;
++			}
++			else if (col->generated == ATTRIBUTE_GENERATED_ROW_END)
++			{
++				if (end_col != NULL)
++					ereport(ERROR,
++							(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
++							 errmsg("multiple GENERATED ALWAYS AS ROW END columns are not allowed")));
++				end_col = col;
++			}
++		}
++		if (start_col != NULL || end_col != NULL)
++		{
++			if (!cxt.system_versioning || cxt.periodConstraints == NIL)
++				ereport(ERROR,
++						(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
++						 errmsg("GENERATED ALWAYS AS ROW START/END requires WITH SYSTEM VERSIONING and PERIOD FOR SYSTEM_TIME")));
++		}
++		if (cxt.periodConstraints != NIL)
++		{
++			Constraint *pc = linitial_node(Constraint, cxt.periodConstraints);
++			char	   *sname = strVal(linitial(pc->keys));
++			char	   *ename = strVal(lsecond(pc->keys));
++			ColumnDef  *ca = NULL;
++			ColumnDef  *cb = NULL;
++
++			foreach(lc, cxt.columns)
++			{
++				ColumnDef  *col = lfirst_node(ColumnDef, lc);
++
++				if (strcmp(col->colname, sname) == 0)
++					ca = col;
++				if (strcmp(col->colname, ename) == 0)
++					cb = col;
++			}
++			if (ca == NULL || cb == NULL)
++				ereport(ERROR,
++						(errcode(ERRCODE_UNDEFINED_COLUMN),
++						 errmsg("column \"%s\" named in PERIOD FOR SYSTEM_TIME does not exist",
++								ca == NULL ? sname : ename)));
++			if (ca->generated != ATTRIBUTE_GENERATED_ROW_START ||
++				cb->generated != ATTRIBUTE_GENERATED_ROW_END)
++				ereport(ERROR,
++						(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
++						 errmsg("PERIOD FOR SYSTEM_TIME columns must be GENERATED ALWAYS AS ROW START and ROW END")));
++			if (start_col == NULL || end_col == NULL ||
++				strcmp(start_col->colname, sname) != 0 ||
++				strcmp(end_col->colname, ename) != 0)
++				ereport(ERROR,
++						(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
++						 errmsg("PERIOD FOR SYSTEM_TIME must match the ROW START and ROW END columns")));
++		}
++		if (cxt.system_versioning && (start_col == NULL || end_col == NULL))
++			ereport(ERROR,
++					(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
++					 errmsg("WITH SYSTEM VERSIONING requires GENERATED ALWAYS AS ROW START and ROW END columns")));
++	}
++
+ 	/*
+ 	 * Transfer anything we already have in cxt.alist into save_alist, to keep
+ 	 * it separate from the output of transformIndexConstraints.  (This may
+@@ -672,6 +771,66 @@ transformColumnDefinition(CreateStmtContext *cxt, ColumnDef *column)
+ 	/* Process column constraints, if any... */
+ 	transformConstraintAttrs(cxt, column->constraints);
+ 
++	/* Check for system-versioning period column markers */
++	{
++		bool		saw_row_start = false;
++		bool		saw_row_end = false;
++		ListCell   *rc;
++
++		foreach(rc, column->constraints)
++		{
++			Constraint *con = lfirst_node(Constraint, rc);
++
++			if (con->contype == CONSTR_ROW_START)
++				saw_row_start = true;
++			else if (con->contype == CONSTR_ROW_END)
++				saw_row_end = true;
++		}
++		if (saw_row_start || saw_row_end)
++		{
++			Oid			typeOid;
++
++			if (saw_row_start && saw_row_end)
++				ereport(ERROR,
++						(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
++						 errmsg("column \"%s\" cannot be both ROW START and ROW END",
++								column->colname)));
++			if (!cxt->system_versioning)
++				ereport(ERROR,
++						(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
++						 errmsg("GENERATED ALWAYS AS ROW START/END requires WITH SYSTEM VERSIONING")));
++			if (column->typeName == NULL)
++				ereport(ERROR,
++						(errcode(ERRCODE_DATATYPE_MISMATCH),
++						 errmsg("system versioning period column \"%s\" must be of type timestamp with time zone",
++								column->colname)));
++			typeOid = typenameTypeId(cxt->pstate, column->typeName);
++			if (typeOid != TIMESTAMPTZOID)
++				ereport(ERROR,
++						(errcode(ERRCODE_DATATYPE_MISMATCH),
++						 errmsg("system versioning period column \"%s\" must be of type timestamp with time zone",
++								column->colname),
++						 parser_errposition(cxt->pstate, column->location)));
++			foreach(rc, column->constraints)
++			{
++				Constraint *con = lfirst_node(Constraint, rc);
++
++				if (con->contype == CONSTR_NULL ||
++					con->contype == CONSTR_DEFAULT ||
++					con->contype == CONSTR_IDENTITY ||
++					con->contype == CONSTR_GENERATED)
++					ereport(ERROR,
++							(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
++							 errmsg("system versioning period column \"%s\" cannot have NULL, DEFAULT, or generated expression",
++									column->colname),
++							 parser_errposition(cxt->pstate, con->location)));
++			}
++			column->generated = saw_row_start ?
++				ATTRIBUTE_GENERATED_ROW_START : ATTRIBUTE_GENERATED_ROW_END;
++			column->is_not_null = true;
++		}
++	}
++
+ 	saw_nullable = false;
+ 	saw_default = false;
+ 	saw_identity = false;
+@@ -838,6 +997,11 @@ transformColumnDefinition(CreateStmtContext *cxt, ColumnDef *column)
+ 				/* transformConstraintAttrs took care of these */
+ 				break;
+ 
++			case CONSTR_ROW_START:
++			case CONSTR_ROW_END:
++				/* handled above */
++				break;
++
+ 			default:
+ 				elog(ERROR, "unrecognized constraint type: %d",
+ 					 constraint->contype);
+@@ -948,6 +1112,10 @@ transformTableConstraint(CreateStmtContext *cxt, Constraint *constraint)
+ 			cxt->fkconstraints = lappend(cxt->fkconstraints, constraint);
+ 			break;
+ 
++		case CONSTR_PERIOD:
++			cxt->periodConstraints = lappend(cxt->periodConstraints, constraint);
++			break;
++
+ 		case CONSTR_NULL:
+ 		case CONSTR_NOTNULL:
+ 		case CONSTR_DEFAULT:
+@@ -3342,6 +3510,8 @@ transformAlterTableStmt(Oid relid, AlterTableStmt *stmt,
+ 	cxt.ispartitioned = (rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE);
+ 	cxt.partbound = NULL;
+ 	cxt.ofType = false;
++	cxt.periodConstraints = NIL;
++	cxt.system_versioning = false;
+ 
+ 	/*
+ 	 * Transform ALTER subcommands that need it (most don't).  These largely
+diff --git a/src/backend/parser/parser.c b/src/backend/parser/parser.c
+index 118488c..08b3c4b 100644
+--- a/src/backend/parser/parser.c
++++ b/src/backend/parser/parser.c
+@@ -137,6 +137,9 @@ base_yylex(YYSTYPE *lvalp, YYLTYPE *llocp, core_yyscan_t yyscanner)
+ 	 */
+ 	switch (cur_token)
+ 	{
++		case FOR:
++			cur_token_length = 3;
++			break;
+ 		case FORMAT:
+ 			cur_token_length = 6;
+ 			break;
+@@ -194,6 +197,12 @@ base_yylex(YYSTYPE *lvalp, YYLTYPE *llocp, core_yyscan_t yyscanner)
+ 	/* Replace cur_token if needed, based on lookahead */
+ 	switch (cur_token)
+ 	{
++		case FOR:
++			/* Replace FOR by FOR_SYSTEM_TIME if followed by SYSTEM_TIME */
++			if (next_token == SYSTEM_TIME)
++				cur_token = FOR_SYSTEM_TIME;
++			break;
++
+ 		case FORMAT:
+ 			/* Replace FORMAT by FORMAT_LA if it's followed by JSON */
+ 			switch (next_token)
+diff --git a/src/backend/rewrite/rewriteHandler.c b/src/backend/rewrite/rewriteHandler.c
+index b25455d..cc06145 100644
+--- a/src/backend/rewrite/rewriteHandler.c
++++ b/src/backend/rewrite/rewriteHandler.c
+@@ -24,6 +24,8 @@
+ #include "access/sysattr.h"
+ #include "access/table.h"
+ #include "catalog/dependency.h"
++#include "catalog/namespace.h"
++#include "catalog/pg_type.h"
+ #include "commands/trigger.h"
+ #include "executor/executor.h"
+ #include "foreign/fdwapi.h"
+@@ -97,6 +99,7 @@ static List *matchLocks(CmdType event, Relation relation,
+ static Query *fireRIRrules(Query *parsetree, List *activeRIRs);
+ static Bitmapset *adjust_view_column_set(Bitmapset *cols, List *targetlist);
+ static List *get_generated_columns(Relation rel, int rt_index);
++static Query *expand_sysver_rtes(Query *parsetree);
+ 
+ 
+ /*
+@@ -2008,6 +2011,443 @@ fireRIRonSubLink(Node *node, fireRIRonSubLink_context *context)
+ }
+ 
+ 
++/*
++ * Build a comparison OpExpr between two timestamptz expressions.
++ */
++static Expr *
++make_sysver_cmp(const char *opname, Expr *left, Expr *right)
++{
++	List	   *opnames = list_make1(makeString(pstrdup(opname)));
++	Oid			opno = OpernameGetOprid(opnames, TIMESTAMPTZOID, TIMESTAMPTZOID);
++	OpExpr	   *op;
++
++	if (!OidIsValid(opno))
++		elog(ERROR, "cache lookup failed for operator %s", opname);
++	op = (OpExpr *) make_opclause(opno, BOOLOID, false,
++								  left, right, InvalidOid, InvalidOid);
++	op->opfuncid = get_opcode(opno);
++	return (Expr *) op;
++}
++
++static Expr *
++make_sysver_var(int varno, AttrNumber attno)
++{
++	return (Expr *) makeVar(varno, attno, TIMESTAMPTZOID, -1,
++							InvalidOid, 0);
++}
++
++typedef struct SysVerBoundAdjustContext
++{
++	int			depth;
++	int			inc;
++} SysVerBoundAdjustContext;
++
++static bool
++adjust_sysver_bound_walker(Node *node, void *context)
++{
++	SysVerBoundAdjustContext *ctx = (SysVerBoundAdjustContext *) context;
++
++	if (node == NULL)
++		return false;
++	if (IsA(node, Query))
++	{
++		bool		result;
++
++		ctx->depth++;
++		result = query_tree_walker((Query *) node,
++								   adjust_sysver_bound_walker,
++								   ctx,
++								   QTW_EXAMINE_RTES_BEFORE);
++		ctx->depth--;
++		return result;
++	}
++	if (IsA(node, RangeTblEntry))
++	{
++		RangeTblEntry *rte = (RangeTblEntry *) node;
++
++		if (rte->rtekind == RTE_CTE &&
++			rte->ctelevelsup >= (Index) ctx->depth)
++			rte->ctelevelsup += ctx->inc;
++		return false;
++	}
++	if (IsA(node, Var))
++	{
++		Var		   *var = (Var *) node;
++
++		if (ctx->depth > 0 && var->varlevelsup >= (Index) ctx->depth)
++			var->varlevelsup += ctx->inc;
++		return false;
++	}
++	return expression_tree_walker(node, adjust_sysver_bound_walker, context);
++}
++
++/*
++ * Copy a temporal bound expression for insertion two query levels deeper
++ * into a leaf subquery.  Adjust CTE and outer-Var level references so that
++ * uncorrelated scalar subqueries referencing enclosing CTEs keep working.
++ */
++static Expr *
++copy_sysver_bound(Node *bound)
++{
++	Expr	   *expr = (Expr *) copyObject(bound);
++	SysVerBoundAdjustContext ctx;
++
++	ctx.depth = 0;
++	ctx.inc = 2;
++	(void) adjust_sysver_bound_walker((Node *) expr, &ctx);
++	return expr;
++}
++
++/*
++ * Construct the WHERE predicate for a temporal leaf query.
++ */
++static Expr *
++make_sysver_filter(RangeTblEntry *rte, int varno,
++				   AttrNumber startatt, AttrNumber endatt)
++{
++	Expr	   *start = make_sysver_var(varno, startatt);
++	Expr	   *end = make_sysver_var(varno, endatt);
++	Expr	   *t1;
++	Expr	   *t2;
++	List	   *clauses = NIL;
++
++	switch (rte->sysver_type)
++	{
++		case SYSVER_AS_OF:
++			t1 = copy_sysver_bound(rte->sysver_start);
++			clauses = list_make2(make_sysver_cmp("<=", start, t1),
++								 make_sysver_cmp(">", end, (Expr *) copyObject(t1)));
++			break;
++		case SYSVER_FROM_TO:
++			t1 = copy_sysver_bound(rte->sysver_start);
++			t2 = copy_sysver_bound(rte->sysver_end);
++			clauses = list_make3(make_sysver_cmp("<", (Expr *) copyObject(t1), t2),
++								 make_sysver_cmp("<", start, (Expr *) copyObject(t2)),
++								 make_sysver_cmp(">", end, t1));
++			break;
++		case SYSVER_BETWEEN:
++			t1 = copy_sysver_bound(rte->sysver_start);
++			t2 = copy_sysver_bound(rte->sysver_end);
++			clauses = list_make3(make_sysver_cmp("<=", (Expr *) copyObject(t1), t2),
++								 make_sysver_cmp("<=", start, (Expr *) copyObject(t2)),
++								 make_sysver_cmp(">", end, t1));
++			break;
++		case SYSVER_ALL:
++			return NULL;
++		default:
++			elog(ERROR, "unrecognized temporal query type: %d",
++				 (int) rte->sysver_type);
++	}
++	return make_andclause(clauses);
++}
++
++static List *
++make_physical_colnames(TupleDesc tupdesc)
++{
++	List	   *colnames = NIL;
++	int			i;
++
++	for (i = 0; i < tupdesc->natts; i++)
++	{
++		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
++
++		if (attr->attisdropped)
++			colnames = lappend(colnames, makeString(pstrdup("")));
++		else
++			colnames = lappend(colnames, makeString(pstrdup(NameStr(attr->attname))));
++	}
++	return colnames;
++}
++
++static Query *
++make_sysver_leaf_query(Relation mainrel, Oid targetoid, bool is_history,
++					   RangeTblEntry *origrte, RTEPermissionInfo *perminfo,
++					   AttrNumber startatt, AttrNumber endatt,
++					   List *colnames)
++{
++	Query	   *qry = makeNode(Query);
++	RangeTblEntry *rte = makeNode(RangeTblEntry);
++	RangeTblRef *rtr = makeNode(RangeTblRef);
++	TupleDesc	tupdesc = RelationGetDescr(mainrel);
++	char	   *relname = get_rel_name(targetoid);
++	Expr	   *filter;
++	int			i;
++
++	qry->commandType = CMD_SELECT;
++	qry->querySource = QSRC_ORIGINAL;
++	qry->canSetTag = false;
++
++	rte->rtekind = RTE_RELATION;
++	rte->relid = targetoid;
++	rte->relkind = get_rel_relkind(targetoid);
++	rte->rellockmode = AccessShareLock;
++	rte->inh = false;
++	rte->perminfoindex = is_history ? 0 : 1;
++	rte->alias = makeAlias(relname, NIL);
++	rte->eref = makeAlias(relname, copyObject(colnames));
++	rte->lateral = false;
++	rte->inFromCl = true;
++
++	qry->rtable = list_make1(rte);
++	if (!is_history)
++	{
++		if (perminfo == NULL)
++			elog(ERROR, "missing permission info for temporal relation");
++		qry->rteperminfos = list_make1(copyObject(perminfo));
++	}
++
++	for (i = 0; i < tupdesc->natts; i++)
++	{
++		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
++		TargetEntry *tle;
++		Expr	   *expr;
++		char	   *resname;
++
++		if (attr->attisdropped)
++		{
++			expr = (Expr *) makeNullConst(INT4OID, -1, InvalidOid);
++			resname = pstrdup("");
++		}
++		else
++		{
++			expr = (Expr *) makeVar(1, i + 1, attr->atttypid,
++									attr->atttypmod, attr->attcollation, 0);
++			resname = pstrdup(NameStr(attr->attname));
++		}
++		tle = makeTargetEntry(expr, i + 1, resname, false);
++		qry->targetList = lappend(qry->targetList, tle);
++	}
++
++	rtr->rtindex = 1;
++	filter = make_sysver_filter(origrte, 1, startatt, endatt);
++	qry->jointree = makeFromExpr(list_make1(rtr), filter);
++	qry->hasSubLinks = checkExprHasSubLink((Node *) filter);
++	qry->hasRowSecurity = false;
++	qry->hasAggs = false;
++	qry->hasWindowFuncs = false;
++	qry->hasTargetSRFs = false;
++	qry->resultRelation = 0;
++
++	return qry;
++}
++
++static RangeTblEntry *
++make_sysver_union_rte(Query *leaf, const char *aliasname, List *colnames)
++{
++	RangeTblEntry *rte = makeNode(RangeTblEntry);
++
++	rte->rtekind = RTE_SUBQUERY;
++	rte->subquery = leaf;
++	rte->alias = makeAlias(aliasname, NIL);
++	rte->eref = makeAlias(aliasname, copyObject(colnames));
++	rte->lateral = false;
++	rte->inh = false;
++	rte->security_barrier = false;
++	rte->perminfoindex = 0;
++	rte->relid = InvalidOid;
++	rte->relkind = 0;
++	rte->rellockmode = NoLock;
++	return rte;
++}
++
++/*
++ * Replace every temporal RangeTblEntry in the query's rtable with a
++ * UNION ALL subquery over the current table and its companion history table.
++ * The RLS securityQuals attached to the original RTE remain on the
++ * replacement subquery RTE, so they gate rows from both tables using each
++ * version's own column values.
++ */
++static Query *
++expand_sysver_rtes(Query *parsetree)
++{
++	int			rt_index;
++
++	for (rt_index = 1; rt_index <= list_length(parsetree->rtable); rt_index++)
++	{
++		RangeTblEntry *rte = rt_fetch(rt_index, parsetree->rtable);
++		Relation	mainrel;
++		Relation	histrel;
++		Oid			mainoid;
++		Oid			histoid;
++		TupleDesc	tupdesc;
++		AttrNumber	startatt = InvalidAttrNumber;
++		AttrNumber	endatt = InvalidAttrNumber;
++		List	   *colnames;
++		List	   *coltypes = NIL;
++		List	   *coltypmods = NIL;
++		List	   *colcollations = NIL;
++		RTEPermissionInfo *perminfo = NULL;
++		Index		oldpermidx;
++		Query	   *leafm;
++		Query	   *leafh;
++		Query	   *unionq;
++		SetOperationStmt *setop;
++		RangeTblRef *larg;
++		RangeTblRef *rarg;
++		int			i;
++
++		if (rte->rtekind != RTE_RELATION ||
++			rte->sysver_type == SYSVER_NONE)
++			continue;
++
++		mainoid = rte->relid;
++		oldpermidx = rte->perminfoindex;
++		mainrel = table_open(mainoid, NoLock);
++		histoid = mainrel->rd_rel->relhistoryid;
++		if (!OidIsValid(histoid))
++		{
++			table_close(mainrel, NoLock);
++			elog(ERROR, "system-versioned relation has no history table");
++		}
++		histrel = table_open(histoid, AccessShareLock);
++		tupdesc = RelationGetDescr(mainrel);
++
++		for (i = 0; i < tupdesc->natts; i++)
++		{
++			Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
++
++			if (attr->attgenerated == ATTRIBUTE_GENERATED_ROW_START)
++				startatt = attr->attnum;
++			else if (attr->attgenerated == ATTRIBUTE_GENERATED_ROW_END)
++				endatt = attr->attnum;
++		}
++		if (startatt == InvalidAttrNumber || endatt == InvalidAttrNumber)
++		{
++			table_close(histrel, NoLock);
++			table_close(mainrel, NoLock);
++			elog(ERROR, "system-versioned relation lacks period columns");
++		}
++		if (RelationGetDescr(histrel)->natts != tupdesc->natts)
++		{
++			table_close(histrel, NoLock);
++			table_close(mainrel, NoLock);
++			elog(ERROR, "history table does not match main table");
++		}
++
++		if (oldpermidx > 0)
++		{
++			perminfo = getRTEPermissionInfo(parsetree->rteperminfos, rte);
++			perminfo = copyObject(perminfo);
++		}
++		else
++		{
++			perminfo = makeNode(RTEPermissionInfo);
++			perminfo->relid = mainoid;
++			perminfo->requiredPerms = ACL_SELECT;
++			perminfo->checkAsUser = InvalidOid;
++		}
++
++		colnames = make_physical_colnames(tupdesc);
++		for (i = 0; i < tupdesc->natts; i++)
++		{
++			Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
++
++			if (attr->attisdropped)
++			{
++				coltypes = lappend_oid(coltypes, INT4OID);
++				coltypmods = lappend_int(coltypmods, -1);
++				colcollations = lappend_oid(colcollations, InvalidOid);
++			}
++			else
++			{
++				coltypes = lappend_oid(coltypes, attr->atttypid);
++				coltypmods = lappend_int(coltypmods, attr->atttypmod);
++				colcollations = lappend_oid(colcollations, attr->attcollation);
++			}
++		}
++
++		leafm = make_sysver_leaf_query(mainrel, mainoid, false, rte,
++									   perminfo, startatt, endatt, colnames);
++		leafh = make_sysver_leaf_query(mainrel, histoid, true, rte,
++									   NULL, startatt, endatt, colnames);
++
++		table_close(histrel, NoLock);
++		table_close(mainrel, NoLock);
++
++		unionq = makeNode(Query);
++		unionq->commandType = CMD_SELECT;
++		unionq->querySource = QSRC_ORIGINAL;
++		unionq->canSetTag = false;
++		unionq->rtable = list_make2(
++			make_sysver_union_rte(leafm, "*SELECT* 1", colnames),
++			make_sysver_union_rte(leafh, "*SELECT* 2", colnames));
++		unionq->rteperminfos = NIL;
++
++		larg = makeNode(RangeTblRef);
++		larg->rtindex = 1;
++		rarg = makeNode(RangeTblRef);
++		rarg->rtindex = 2;
++		setop = makeNode(SetOperationStmt);
++		setop->op = SETOP_UNION;
++		setop->all = true;
++		setop->larg = (Node *) larg;
++		setop->rarg = (Node *) rarg;
++		setop->colTypes = coltypes;
++		setop->colTypmods = coltypmods;
++		setop->colCollations = colcollations;
++		setop->groupClauses = NIL;
++		unionq->setOperations = (Node *) setop;
++
++		for (i = 0; i < tupdesc->natts; i++)
++		{
++			Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
++			Var		   *var;
++			TargetEntry *tle;
++			char	   *resname;
++
++			if (attr->attisdropped)
++			{
++				var = makeVar(1, i + 1, INT4OID, -1, InvalidOid, 0);
++				resname = pstrdup("");
++			}
++			else
++			{
++				var = makeVar(1, i + 1, attr->atttypid, attr->atttypmod,
++							  attr->attcollation, 0);
++				resname = pstrdup(NameStr(attr->attname));
++			}
++			tle = makeTargetEntry((Expr *) var, i + 1, resname, false);
++			unionq->targetList = lappend(unionq->targetList, tle);
++		}
++		unionq->jointree = makeFromExpr(NIL, NULL);
++		unionq->hasSubLinks = leafm->hasSubLinks || leafh->hasSubLinks;
++		unionq->hasRowSecurity = false;
++		unionq->resultRelation = 0;
++
++		if (oldpermidx > 0)
++		{
++			ListCell   *cell = list_nth_cell(parsetree->rteperminfos,
++											 oldpermidx - 1);
++			ListCell   *lc;
++
++			parsetree->rteperminfos = list_delete_cell(parsetree->rteperminfos,
++													   cell);
++			foreach(lc, parsetree->rtable)
++			{
++				RangeTblEntry *other = lfirst_node(RangeTblEntry, lc);
++
++				if (other->perminfoindex > oldpermidx)
++					other->perminfoindex--;
++			}
++		}
++
++		rte->rtekind = RTE_SUBQUERY;
++		rte->subquery = unionq;
++		rte->relid = InvalidOid;
++		rte->relkind = 0;
++		rte->rellockmode = NoLock;
++		rte->perminfoindex = 0;
++		rte->inh = false;
++		rte->tablesample = NULL;
++		rte->sysver_type = SYSVER_NONE;
++		rte->sysver_start = NULL;
++		rte->sysver_end = NULL;
++		rte->security_barrier = true;
++	}
++
++	return parsetree;
++}
++
+ /*
+  * fireRIRrules -
+  *	Apply all RIR rules on each rangetable entry in the given query
+@@ -2327,6 +2767,8 @@ fireRIRrules(Query *parsetree, List *activeRIRs)
+ 		table_close(rel, NoLock);
+ 	}
+ 
++	parsetree = expand_sysver_rtes(parsetree);
++
+ 	return parsetree;
+ }
+ 
+@@ -2783,6 +3225,9 @@ view_query_is_auto_updatable(Query *viewquery, bool check_cols)
+ 	if (base_rte->tablesample)
+ 		return gettext_noop("Views containing TABLESAMPLE are not automatically updatable.");
+ 
++	if (base_rte->sysver_type != SYSVER_NONE)
++		return gettext_noop("Views containing FOR SYSTEM_TIME are not automatically updatable.");
++
+ 	/*
+ 	 * Check that the view has at least one updatable column. This is required
+ 	 * for INSERT/UPDATE but not for DELETE.
+diff --git a/src/backend/utils/adt/ruleutils.c b/src/backend/utils/adt/ruleutils.c
+index 2d3625c..013ea86 100644
+--- a/src/backend/utils/adt/ruleutils.c
++++ b/src/backend/utils/adt/ruleutils.c
+@@ -491,6 +491,7 @@ static void get_from_clause(Query *query, const char *prefix,
+ 							deparse_context *context);
+ static void get_from_clause_item(Node *jtnode, Query *query,
+ 								 deparse_context *context);
++static void get_sysver_clause(RangeTblEntry *rte, deparse_context *context);
+ static void get_rte_alias(RangeTblEntry *rte, int varno, bool use_as,
+ 						  deparse_context *context);
+ static void get_column_alias_list(deparse_columns *colinfo,
+@@ -12170,6 +12171,43 @@ get_from_clause(Query *query, const char *prefix, deparse_context *context)
+ 	}
+ }
+ 
++/*
++ * Print a FOR SYSTEM_TIME clause for a temporal RTE, if any.
++ */
++static void
++get_sysver_clause(RangeTblEntry *rte, deparse_context *context)
++{
++	StringInfo	buf = context->buf;
++
++	switch (rte->sysver_type)
++	{
++		case SYSVER_NONE:
++			break;
++		case SYSVER_AS_OF:
++			appendStringInfoString(buf, " FOR SYSTEM_TIME AS OF ");
++			get_rule_expr((Node *) rte->sysver_start, context, false);
++			break;
++		case SYSVER_FROM_TO:
++			appendStringInfoString(buf, " FOR SYSTEM_TIME FROM ");
++			get_rule_expr((Node *) rte->sysver_start, context, false);
++			appendStringInfoString(buf, " TO ");
++			get_rule_expr((Node *) rte->sysver_end, context, false);
++			break;
++		case SYSVER_BETWEEN:
++			appendStringInfoString(buf, " FOR SYSTEM_TIME BETWEEN ");
++			get_rule_expr((Node *) rte->sysver_start, context, false);
++			appendStringInfoString(buf, " AND ");
++			get_rule_expr((Node *) rte->sysver_end, context, false);
++			break;
++		case SYSVER_ALL:
++			appendStringInfoString(buf, " FOR SYSTEM_TIME ALL");
++			break;
++		default:
++			elog(ERROR, "unrecognized temporal query type: %d",
++				 (int) rte->sysver_type);
++	}
++}
++
+ static void
+ get_from_clause_item(Node *jtnode, Query *query, deparse_context *context)
+ {
+@@ -12195,6 +12233,7 @@ get_from_clause_item(Node *jtnode, Query *query, deparse_context *context)
+ 								 only_marker(rte),
+ 								 generate_relation_name(rte->relid,
+ 														context->namespaces));
++				get_sysver_clause(rte, context);
+ 				break;
+ 			case RTE_SUBQUERY:
+ 				/* Subquery RTE */
+diff --git a/src/bin/psql/describe.c b/src/bin/psql/describe.c
+index 335d338..9b16631 100644
+--- a/src/bin/psql/describe.c
++++ b/src/bin/psql/describe.c
+@@ -2093,6 +2093,10 @@ describeOneTableDetails(const char *schemaname,
+ 									   PQgetvalue(res, i, attrdef_col));
+ 				mustfree = true;
+ 			}
++			else if (generated[0] == ATTRIBUTE_GENERATED_ROW_START)
++				default_str = "generated always as row start";
++			else if (generated[0] == ATTRIBUTE_GENERATED_ROW_END)
++				default_str = "generated always as row end";
+ 			else
+ 				default_str = PQgetvalue(res, i, attrdef_col);
+ 
+diff --git a/src/include/catalog/catversion.h b/src/include/catalog/catversion.h
+index 9b4442e..a7d994b 100644
+--- a/src/include/catalog/catversion.h
++++ b/src/include/catalog/catversion.h
+@@ -57,6 +57,6 @@
+  */
+ 
+ /*							yyyymmddN */
+-#define CATALOG_VERSION_NO	202406281
++#define CATALOG_VERSION_NO	202406282
+ 
+ #endif
+diff --git a/src/include/catalog/heap.h b/src/include/catalog/heap.h
+index 1c8dadb..d1389eb 100644
+--- a/src/include/catalog/heap.h
++++ b/src/include/catalog/heap.h
+@@ -113,6 +113,9 @@ extern void InsertPgClassTuple(Relation pg_class_desc,
+ 							   Oid new_rel_oid,
+ 							   Datum relacl,
+ 							   Datum reloptions);
++extern void SetRelationHistoryFields(Oid relid, Oid histoid, bool ishist);
++extern Oid	GetRelationHistoryId(Oid relid);
++extern bool IsHistoryRelation(Oid relid);
+ 
+ extern List *AddRelationNewConstraints(Relation rel,
+ 									   List *newColDefaults,
+diff --git a/src/include/catalog/pg_attribute.h b/src/include/catalog/pg_attribute.h
+index 9926653..fbcfe13 100644
+--- a/src/include/catalog/pg_attribute.h
++++ b/src/include/catalog/pg_attribute.h
+@@ -234,6 +234,8 @@ MAKE_SYSCACHE(ATTNUM, pg_attribute_relid_attnum_index, 128);
+ #define		  ATTRIBUTE_IDENTITY_BY_DEFAULT 'd'
+ 
+ #define		  ATTRIBUTE_GENERATED_STORED	's'
++#define		  ATTRIBUTE_GENERATED_ROW_START	'b'
++#define		  ATTRIBUTE_GENERATED_ROW_END		'e'
+ 
+ /*
+  * Reserved attoptions key used, in the back branches, to store the attribute
+diff --git a/src/include/catalog/pg_class.h b/src/include/catalog/pg_class.h
+index 402d807..b962d1e 100644
+--- a/src/include/catalog/pg_class.h
++++ b/src/include/catalog/pg_class.h
+@@ -122,6 +122,12 @@ CATALOG(pg_class,1259,RelationRelationId) BKI_BOOTSTRAP BKI_ROWTYPE_OID(83,Relat
+ 	/* link to original rel during table rewrite; otherwise 0 */
+ 	Oid			relrewrite BKI_DEFAULT(0) BKI_LOOKUP_OPT(pg_class);
+ 
++	/* OID of companion system-versioning history table, or 0 */
++	Oid			relhistoryid BKI_DEFAULT(0) BKI_LOOKUP_OPT(pg_class);
++
++	/* T if this relation is a system-versioning history table */
++	bool		relishistory BKI_DEFAULT(f);
++
+ 	/* all Xids < this are frozen in this rel */
+ 	TransactionId relfrozenxid BKI_DEFAULT(3);	/* FirstNormalTransactionId */
+ 
+diff --git a/src/include/executor/nodeModifyTable.h b/src/include/executor/nodeModifyTable.h
+index 681cdaa..915d485 100644
+--- a/src/include/executor/nodeModifyTable.h
++++ b/src/include/executor/nodeModifyTable.h
+@@ -23,6 +23,12 @@ extern void ExecComputeStoredGenerated(ResultRelInfo *resultRelInfo,
+ 									   EState *estate, TupleTableSlot *slot,
+ 									   CmdType cmdtype);
+ 
++extern void ExecStampSystemTime(Relation rel, TupleTableSlot *slot,
++								EState *estate);
++
++extern void ExecStampSystemTime(Relation rel, TupleTableSlot *slot,
++								EState *estate);
++
+ extern ModifyTableState *ExecInitModifyTable(ModifyTable *node, EState *estate, int eflags);
+ extern void ExecEndModifyTable(ModifyTableState *node);
+ extern void ExecReScanModifyTable(ModifyTableState *node);
+diff --git a/src/include/nodes/execnodes.h b/src/include/nodes/execnodes.h
+index ac0b1d5..93c1633 100644
+--- a/src/include/nodes/execnodes.h
++++ b/src/include/nodes/execnodes.h
+@@ -510,6 +510,9 @@ typedef struct ResultRelInfo
+ 	/* available to save private state of FDW */
+ 	void	   *ri_FdwState;
+ 
++	/* private state for system-versioning history archiving */
++	void	   *ri_SysVerState;
++
+ 	/* true when modifying foreign table directly */
+ 	bool		ri_usesFdwDirectModify;
+ 
+diff --git a/src/include/nodes/parsenodes.h b/src/include/nodes/parsenodes.h
+index 9569919..065505a 100644
+--- a/src/include/nodes/parsenodes.h
++++ b/src/include/nodes/parsenodes.h
+@@ -1104,6 +1104,11 @@ typedef struct RangeTblEntry
+ 	/* sampling info, or NULL */
+ 	struct TableSampleClause *tablesample;
+ 
++	/* FOR SYSTEM_TIME temporal query info (RTE_RELATION only) */
++	TemporalType sysver_type pg_node_attr(query_jumble_ignore);
++	Node	   *sysver_start pg_node_attr(query_jumble_ignore);
++	Node	   *sysver_end pg_node_attr(query_jumble_ignore);
++
+ 	/*
+ 	 * Fields valid for a subquery RTE (else NULL):
+ 	 */
+@@ -2665,6 +2670,7 @@ typedef struct CreateStmt
+ 	char	   *tablespacename; /* table space to use, or NULL */
+ 	char	   *accessMethod;	/* table access method */
+ 	bool		if_not_exists;	/* just do nothing if it already exists? */
++	bool		system_versioning; /* WITH SYSTEM VERSIONING? */
+ } CreateStmt;
+ 
+ /* ----------
+@@ -2715,6 +2721,9 @@ typedef enum ConstrType			/* types of constraints */
+ 	CONSTR_ATTR_NOT_DEFERRABLE,
+ 	CONSTR_ATTR_DEFERRED,
+ 	CONSTR_ATTR_IMMEDIATE,
++	CONSTR_ROW_START,			/* GENERATED ALWAYS AS ROW START */
++	CONSTR_ROW_END,				/* GENERATED ALWAYS AS ROW END */
++	CONSTR_PERIOD,				/* PERIOD FOR SYSTEM_TIME */
+ } ConstrType;
+ 
+ /* Foreign key action codes */
+diff --git a/src/include/nodes/primnodes.h b/src/include/nodes/primnodes.h
+index f8187f4..472a414 100644
+--- a/src/include/nodes/primnodes.h
++++ b/src/include/nodes/primnodes.h
+@@ -60,6 +60,16 @@ typedef enum OnCommitAction
+ 	ONCOMMIT_DROP,				/* ON COMMIT DROP */
+ } OnCommitAction;
+ 
++/* Temporal query type for FOR SYSTEM_TIME */
++typedef enum TemporalType
++{
++	SYSVER_NONE = 0,
++	SYSVER_AS_OF,
++	SYSVER_FROM_TO,
++	SYSVER_BETWEEN,
++	SYSVER_ALL,
++} TemporalType;
++
+ /*
+  * RangeVar - range variable, used in FROM clauses
+  *
+@@ -90,6 +100,11 @@ typedef struct RangeVar
+ 	/* table alias & optional column aliases */
+ 	Alias	   *alias;
+ 
++	/* FOR SYSTEM_TIME clause, if any (raw parse tree) */
++	TemporalType sysver_type;
++	Node	   *sysver_start;
++	Node	   *sysver_end;
++
+ 	/* token location, or -1 if unknown */
+ 	ParseLoc	location;
+ } RangeVar;
+diff --git a/src/include/parser/kwlist.h b/src/include/parser/kwlist.h
+index 658d7ff..8ff9b23 100644
+--- a/src/include/parser/kwlist.h
++++ b/src/include/parser/kwlist.h
+@@ -338,6 +338,7 @@ PG_KEYWORD("partition", PARTITION, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("passing", PASSING, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("password", PASSWORD, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("path", PATH, UNRESERVED_KEYWORD, BARE_LABEL)
++PG_KEYWORD("period", PERIOD, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("placing", PLACING, RESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("plan", PLAN, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("plans", PLANS, UNRESERVED_KEYWORD, BARE_LABEL)
+@@ -437,6 +438,7 @@ PG_KEYWORD("support", SUPPORT, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("symmetric", SYMMETRIC, RESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("sysid", SYSID, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("system", SYSTEM_P, UNRESERVED_KEYWORD, BARE_LABEL)
++PG_KEYWORD("system_time", SYSTEM_TIME, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("system_user", SYSTEM_USER, RESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("table", TABLE, RESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("tables", TABLES, UNRESERVED_KEYWORD, BARE_LABEL)
+@@ -488,6 +490,7 @@ PG_KEYWORD("variadic", VARIADIC, RESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("varying", VARYING, UNRESERVED_KEYWORD, AS_LABEL)
+ PG_KEYWORD("verbose", VERBOSE, TYPE_FUNC_NAME_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("version", VERSION_P, UNRESERVED_KEYWORD, BARE_LABEL)
++PG_KEYWORD("versioning", VERSIONING, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("view", VIEW, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("views", VIEWS, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("volatile", VOLATILE, UNRESERVED_KEYWORD, BARE_LABEL)
+diff --git a/src/interfaces/ecpg/preproc/parser.c b/src/interfaces/ecpg/preproc/parser.c
+index 9daeee3..eb5cfc9 100644
+--- a/src/interfaces/ecpg/preproc/parser.c
++++ b/src/interfaces/ecpg/preproc/parser.c
+@@ -78,6 +78,7 @@ filtered_base_yylex(void)
+ 	 */
+ 	switch (cur_token)
+ 	{
++		case FOR:
+ 		case FORMAT:
+ 		case NOT:
+ 		case NULLS_P:
+@@ -112,6 +113,12 @@ filtered_base_yylex(void)
+ 	/* Replace cur_token if needed, based on lookahead */
+ 	switch (cur_token)
+ 	{
++		case FOR:
++			/* Replace FOR by FOR_SYSTEM_TIME if followed by SYSTEM_TIME */
++			if (next_token == SYSTEM_TIME)
++				cur_token = FOR_SYSTEM_TIME;
++			break;
++
+ 		case FORMAT:
+ 			/* Replace FORMAT by FORMAT_LA if it's followed by JSON */
+ 			switch (next_token)
+diff --git a/src/test/regress/expected/oidjoins.out b/src/test/regress/expected/oidjoins.out
+index 215eb89..f0c1981 100644
+--- a/src/test/regress/expected/oidjoins.out
++++ b/src/test/regress/expected/oidjoins.out
+@@ -82,6 +82,7 @@ NOTICE:  checking pg_class {relam} => pg_am {oid}
+ NOTICE:  checking pg_class {reltablespace} => pg_tablespace {oid}
+ NOTICE:  checking pg_class {reltoastrelid} => pg_class {oid}
+ NOTICE:  checking pg_class {relrewrite} => pg_class {oid}
++NOTICE:  checking pg_class {relhistoryid} => pg_class {oid}
+ NOTICE:  checking pg_attrdef {adrelid} => pg_class {oid}
+ NOTICE:  checking pg_attrdef {adrelid,adnum} => pg_attribute {attrelid,attnum}
+ NOTICE:  checking pg_constraint {connamespace} => pg_namespace {oid}
+diff --git a/src/test/regress/expected/sysver.out b/src/test/regress/expected/sysver.out
+new file mode 100644
+index 0000000..af6b406
+--- /dev/null
++++ b/src/test/regress/expected/sysver.out
+@@ -0,0 +1,759 @@
++--
++-- SQL:2011 system-versioned temporal tables
++--
++\set VERBOSITY terse
++-- Utility function to capture the SQLSTATE of an expected refusal.
++CREATE FUNCTION sysver_sqlstate(cmd text) RETURNS text
++LANGUAGE plpgsql AS $$
++BEGIN
++  EXECUTE cmd;
++  RETURN 'OK';
++EXCEPTION WHEN OTHERS THEN
++  RETURN SQLSTATE;
++END
++$$;
++--
++-- Catalog layout and history-table invariants
++--
++CREATE TABLE sysver_m (
++    id int PRIMARY KEY,
++    val text DEFAULT 'init' CHECK (val <> ''),
++    gen int GENERATED ALWAYS AS (id * 2) STORED,
++    ident int GENERATED ALWAYS AS IDENTITY,
++    s timestamptz GENERATED ALWAYS AS ROW START NOT NULL,
++    e timestamptz GENERATED ALWAYS AS ROW END NOT NULL,
++    PERIOD FOR SYSTEM_TIME (s, e)
++) WITH SYSTEM VERSIONING;
++SELECT
++    m.relkind = 'r' AS m_relkind,
++    m.relhistoryid = h.oid AS m_histid,
++    NOT m.relishistory AS m_not_hist,
++    h.relkind = 'r' AS h_relkind,
++    h.relname = 'pg_sysver_' || m.oid AS h_name,
++    h.relnamespace = m.relnamespace AS h_namespace,
++    h.relpersistence = m.relpersistence AS h_persistence,
++    h.relowner = m.relowner AS h_owner,
++    h.reltablespace = m.reltablespace AS h_tablespace,
++    h.relhistoryid = 0 AS h_histid,
++    h.relishistory AS h_hist
++FROM pg_class m
++JOIN pg_class h ON h.oid = m.relhistoryid
++WHERE m.oid = 'sysver_m'::regclass;
++ m_relkind | m_histid | m_not_hist | h_relkind | h_name | h_namespace | h_persistence | h_owner | h_tablespace | h_histid | h_hist 
++-----------+----------+------------+-----------+--------+-------------+---------------+---------+--------------+----------+--------
++ t         | t        | t          | t         | t      | t           | t             | t       | t            | t        | t
++(1 row)
++
++SELECT
++    m.attnum,
++    m.attname,
++    m.attnotnull,
++    m.attgenerated,
++    m.atthasdef,
++    m.attidentity,
++    m.atttypid = 'timestamptz'::regtype AS is_timestamptz,
++    h.attnum = m.attnum AS same_attnum,
++    h.attname = m.attname AS same_name,
++    h.atttypid = m.atttypid AS same_type,
++    h.atttypmod = m.atttypmod AS same_typmod,
++    h.attcollation = m.attcollation AS same_collation,
++    h.attgenerated = '' AS h_no_generated,
++    NOT h.atthasdef AS h_no_default,
++    NOT h.attnotnull AS h_nullable,
++    h.attidentity = '' AS h_no_identity
++FROM pg_attribute m
++JOIN pg_attribute h ON h.attrelid = (SELECT relhistoryid FROM pg_class WHERE oid = 'sysver_m'::regclass)
++                   AND h.attnum = m.attnum
++WHERE m.attrelid = 'sysver_m'::regclass
++  AND m.attnum > 0
++  AND NOT m.attisdropped
++  AND NOT h.attisdropped
++ORDER BY m.attnum;
++ attnum | attname | attnotnull | attgenerated | atthasdef | attidentity | is_timestamptz | same_attnum | same_name | same_type | same_typmod | same_collation | h_no_generated | h_no_default | h_nullable | h_no_identity 
++--------+---------+------------+--------------+-----------+-------------+----------------+-------------+-----------+-----------+-------------+----------------+----------------+--------------+------------+---------------
++      1 | id      | t          |              | f         |             | f              | t           | t         | t         | t           | t              | t              | t            | t          | t
++      2 | val     | f          |              | t         |             | f              | t           | t         | t         | t           | t              | t              | t            | t          | t
++      3 | gen     | f          | s            | t         |             | f              | t           | t         | t         | t           | t              | t              | t            | t          | t
++      4 | ident   | t          |              | f         | a           | f              | t           | t         | t         | t           | t              | t              | t            | t          | t
++      5 | s       | t          | b            | f         |             | t              | t           | t         | t         | t           | t              | t              | t            | t          | t
++      6 | e       | t          | e            | f         |             | t              | t           | t         | t         | t           | t              | t              | t            | t          | t
++(6 rows)
++
++SELECT
++    (SELECT count(*) FROM pg_constraint WHERE conrelid = h.oid) AS h_constraints,
++    (SELECT count(*) FROM pg_trigger WHERE tgrelid = h.oid) AS h_triggers,
++    (SELECT count(*) FROM pg_index WHERE indrelid = h.oid) AS h_indexes,
++    (SELECT string_agg(a.attname, ',' ORDER BY k.ord)
++       FROM pg_index i
++       CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
++       JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
++      WHERE i.indrelid = h.oid) AS h_index_cols
++FROM pg_class m
++JOIN pg_class h ON h.oid = m.relhistoryid
++WHERE m.oid = 'sysver_m'::regclass;
++ h_constraints | h_triggers | h_indexes | h_index_cols 
++---------------+------------+-----------+--------------
++             0 |          0 |         1 | e,s
++(1 row)
++
++--
++-- Timestamp stamping and temporal query boundaries
++--
++CREATE TABLE sysver_t (
++    id int PRIMARY KEY,
++    val text,
++    s timestamptz GENERATED ALWAYS AS ROW START NOT NULL,
++    e timestamptz GENERATED ALWAYS AS ROW END NOT NULL,
++    PERIOD FOR SYSTEM_TIME (s, e)
++) WITH SYSTEM VERSIONING;
++CREATE TEMP TABLE sysver_times (k text PRIMARY KEY, ts timestamptz);
++BEGIN;
++INSERT INTO sysver_t VALUES (1, 'a'), (2, 'b');
++INSERT INTO sysver_times VALUES ('t1', now());
++COMMIT;
++DO $$ BEGIN PERFORM pg_sleep(0.01); END $$;
++BEGIN;
++UPDATE sysver_t SET val = 'a2' WHERE id = 1;
++INSERT INTO sysver_times VALUES ('t2', now());
++COMMIT;
++DO $$ BEGIN PERFORM pg_sleep(0.01); END $$;
++BEGIN;
++DELETE FROM sysver_t WHERE id = 2;
++INSERT INTO sysver_times VALUES ('t3', now());
++COMMIT;
++SELECT
++    string_agg(id || ':' || val, ',' ORDER BY id) AS current_rows,
++    bool_and(s = (SELECT ts FROM sysver_times WHERE k = 't2')
++             AND e = 'infinity'::timestamptz) AS stamped
++FROM sysver_t;
++ current_rows | stamped 
++--------------+---------
++ 1:a2         | t
++(1 row)
++
++SELECT coalesce(string_agg(id || ':' || val, ',' ORDER BY id, s, e), '(none)') AS all_rows
++FROM sysver_t FOR SYSTEM_TIME ALL;
++   all_rows   
++--------------
++ 1:a,1:a2,2:b
++(1 row)
++
++SELECT coalesce(string_agg(id || ':' || val, ',' ORDER BY id, s, e), '(none)') AS asof_t1
++FROM sysver_t FOR SYSTEM_TIME AS OF (SELECT ts FROM sysver_times WHERE k = 't1');
++ asof_t1 
++---------
++ 1:a,2:b
++(1 row)
++
++SELECT coalesce(string_agg(id || ':' || val, ',' ORDER BY id, s, e), '(none)') AS asof_t2
++FROM sysver_t FOR SYSTEM_TIME AS OF (SELECT ts FROM sysver_times WHERE k = 't2');
++ asof_t2  
++----------
++ 1:a2,2:b
++(1 row)
++
++SELECT coalesce(string_agg(id || ':' || val, ',' ORDER BY id, s, e), '(none)') AS asof_t3
++FROM sysver_t FOR SYSTEM_TIME AS OF (SELECT ts FROM sysver_times WHERE k = 't3');
++ asof_t3 
++---------
++ 1:a2
++(1 row)
++
++SELECT coalesce(string_agg(id || ':' || val, ',' ORDER BY id, s, e), '(none)') AS asof_null
++FROM sysver_t FOR SYSTEM_TIME AS OF NULL::timestamptz;
++ asof_null 
++-----------
++ (none)
++(1 row)
++
++SELECT coalesce(string_agg(id || ':' || val, ',' ORDER BY id, s, e), '(none)') AS from_t1_t2
++FROM sysver_t FOR SYSTEM_TIME FROM (SELECT ts FROM sysver_times WHERE k = 't1')
++                             TO (SELECT ts FROM sysver_times WHERE k = 't2');
++ from_t1_t2 
++------------
++ 1:a,2:b
++(1 row)
++
++SELECT coalesce(string_agg(id || ':' || val, ',' ORDER BY id, s, e), '(none)') AS from_t2_t2
++FROM sysver_t FOR SYSTEM_TIME FROM (SELECT ts FROM sysver_times WHERE k = 't2')
++                             TO (SELECT ts FROM sysver_times WHERE k = 't2');
++ from_t2_t2 
++------------
++ (none)
++(1 row)
++
++SELECT coalesce(string_agg(id || ':' || val, ',' ORDER BY id, s, e), '(none)') AS from_t3_t2
++FROM sysver_t FOR SYSTEM_TIME FROM (SELECT ts FROM sysver_times WHERE k = 't3')
++                             TO (SELECT ts FROM sysver_times WHERE k = 't2');
++ from_t3_t2 
++------------
++ (none)
++(1 row)
++
++SELECT coalesce(string_agg(id || ':' || val, ',' ORDER BY id, s, e), '(none)') AS between_t1_t2
++FROM sysver_t FOR SYSTEM_TIME BETWEEN (SELECT ts FROM sysver_times WHERE k = 't1')
++                                AND (SELECT ts FROM sysver_times WHERE k = 't2');
++ between_t1_t2 
++---------------
++ 1:a,1:a2,2:b
++(1 row)
++
++SELECT coalesce(string_agg(id || ':' || val, ',' ORDER BY id, s, e), '(none)') AS between_t2_t2
++FROM sysver_t FOR SYSTEM_TIME BETWEEN (SELECT ts FROM sysver_times WHERE k = 't2')
++                                AND (SELECT ts FROM sysver_times WHERE k = 't2');
++ between_t2_t2 
++---------------
++ 1:a2,2:b
++(1 row)
++
++SELECT coalesce(string_agg(id || ':' || val, ',' ORDER BY id, s, e), '(none)') AS between_t3_t2
++FROM sysver_t FOR SYSTEM_TIME BETWEEN (SELECT ts FROM sysver_times WHERE k = 't3')
++                                AND (SELECT ts FROM sysver_times WHERE k = 't2');
++ between_t3_t2 
++---------------
++ (none)
++(1 row)
++
++PREPARE sysver_q(timestamptz) AS
++SELECT coalesce(string_agg(id || ':' || val, ',' ORDER BY id, s, e), '(none)')
++FROM sysver_t FOR SYSTEM_TIME AS OF $1;
++SELECT ts::text AS t1 FROM sysver_times WHERE k = 't1' \gset
++SELECT ts::text AS t2 FROM sysver_times WHERE k = 't2' \gset
++EXECUTE sysver_q(:'t1');
++ coalesce 
++----------
++ 1:a,2:b
++(1 row)
++
++EXECUTE sysver_q(:'t2');
++ coalesce 
++----------
++ 1:a2,2:b
++(1 row)
++
++EXECUTE sysver_q(NULL);
++ coalesce 
++----------
++ (none)
++(1 row)
++
++SET plan_cache_mode = force_generic_plan;
++EXECUTE sysver_q(:'t1');
++ coalesce 
++----------
++ 1:a,2:b
++(1 row)
++
++EXECUTE sysver_q(:'t2');
++ coalesce 
++----------
++ 1:a2,2:b
++(1 row)
++
++EXECUTE sysver_q(NULL);
++ coalesce 
++----------
++ (none)
++(1 row)
++
++EXECUTE sysver_q(:'t1');
++ coalesce 
++----------
++ 1:a,2:b
++(1 row)
++
++RESET plan_cache_mode;
++DEALLOCATE sysver_q;
++-- self-join with different bounds, column aliases, CTE, aggregates
++SELECT string_agg(a.id || ':' || a.val || ':' || b.val, ',' ORDER BY a.id) AS selfjoin_rows
++FROM sysver_t FOR SYSTEM_TIME AS OF (SELECT ts FROM sysver_times WHERE k = 't1') AS a
++JOIN sysver_t FOR SYSTEM_TIME AS OF (SELECT ts FROM sysver_times WHERE k = 't2') AS b USING (id);
++ selfjoin_rows 
++---------------
++ 1:a:a2,2:b:b
++(1 row)
++
++SELECT string_agg(q.id || ':' || q.v, ',' ORDER BY q.id, q.v) AS aliased_rows
++FROM (SELECT m.id, m.v AS v
++        FROM sysver_t FOR SYSTEM_TIME ALL AS m(id, v, s, e)) q;
++ aliased_rows 
++--------------
++ 1:a,1:a2,2:b
++(1 row)
++
++WITH w AS (SELECT * FROM sysver_t FOR SYSTEM_TIME ALL)
++SELECT string_agg(id || ':' || val, ',' ORDER BY id, val) AS cte_rows FROM w;
++   cte_rows   
++--------------
++ 1:a,1:a2,2:b
++(1 row)
++
++SELECT id, count(*) AS versions FROM sysver_t FOR SYSTEM_TIME ALL GROUP BY id ORDER BY id;
++ id | versions 
++----+----------
++  1 |        2
++  2 |        1
++(2 rows)
++
++WITH x AS (SELECT now() AS ts)
++SELECT count(*) AS cte_bound_rows FROM sysver_t FOR SYSTEM_TIME AS OF (SELECT ts FROM x);
++ cte_bound_rows 
++----------------
++              1
++(1 row)
++
++--
++-- DML paths: ON CONFLICT, MERGE, COPY, RETURNING and savepoint behavior
++--
++CREATE TABLE sysver_dml (
++    id int PRIMARY KEY,
++    val text,
++    s timestamptz GENERATED ALWAYS AS ROW START NOT NULL,
++    e timestamptz GENERATED ALWAYS AS ROW END NOT NULL,
++    PERIOD FOR SYSTEM_TIME (s, e)
++) WITH SYSTEM VERSIONING;
++INSERT INTO sysver_dml VALUES (1, 'a');
++INSERT INTO sysver_dml VALUES (1, 'b') ON CONFLICT (id) DO UPDATE SET val = excluded.val;
++MERGE INTO sysver_dml t
++USING (VALUES (1, 'c'), (2, 'd')) v(id, val) ON t.id = v.id
++WHEN MATCHED THEN UPDATE SET val = v.val
++WHEN NOT MATCHED THEN INSERT (id, val) VALUES (v.id, v.val);
++COPY sysver_dml (id, val) FROM STDIN;
++UPDATE sysver_dml SET val = 'd2' WHERE id = 2;
++DELETE FROM sysver_dml WHERE id = 3;
++INSERT INTO sysver_dml VALUES (4, 'x')
++RETURNING id, val, s = now(), e = 'infinity'::timestamptz;
++ id | val | ?column? | ?column? 
++----+-----+----------+----------
++  4 | x   | t        | t
++(1 row)
++
++DELETE FROM sysver_dml WHERE id = 4
++RETURNING id, val, s = now(), e = 'infinity'::timestamptz;
++ id | val | ?column? | ?column? 
++----+-----+----------+----------
++  4 | x   | f        | t
++(1 row)
++
++SELECT string_agg(id || ':' || val, ',' ORDER BY id, s, e) AS dml_all
++FROM sysver_dml FOR SYSTEM_TIME ALL;
++           dml_all            
++------------------------------
++ 1:a,1:b,1:c,2:d,2:d2,3:e,4:x
++(1 row)
++
++BEGIN;
++INSERT INTO sysver_dml VALUES (10, 'n');
++UPDATE sysver_dml SET val = 'n2' WHERE id = 10;
++SAVEPOINT sp;
++UPDATE sysver_dml SET val = 'n3' WHERE id = 10;
++ROLLBACK TO SAVEPOINT sp;
++DELETE FROM sysver_dml WHERE id = 10;
++COMMIT;
++SELECT count(*) AS collapsed_hist FROM sysver_dml FOR SYSTEM_TIME ALL WHERE id = 10;
++ collapsed_hist 
++----------------
++              0
++(1 row)
++
++--
++-- Views, pg_get_viewdef round-tripping, and updatability
++--
++CREATE VIEW sysver_v_all AS SELECT id, val FROM sysver_t FOR SYSTEM_TIME ALL;
++SELECT pg_get_viewdef('sysver_v_all'::regclass, false);
++            pg_get_viewdef             
++---------------------------------------
++  SELECT id,                          +
++     val                              +
++    FROM sysver_t FOR SYSTEM_TIME ALL;
++(1 row)
++
++SELECT string_agg(id || ':' || val, ',' ORDER BY id, val) AS view_all_rows
++FROM sysver_v_all;
++ view_all_rows 
++---------------
++ 1:a,1:a2,2:b
++(1 row)
++
++CREATE VIEW sysver_v_asof AS
++SELECT v.id, v.val FROM sysver_t FOR SYSTEM_TIME AS OF now() AS v;
++SELECT pg_get_viewdef('sysver_v_asof'::regclass, false);
++                 pg_get_viewdef                  
++-------------------------------------------------
++  SELECT id,                                    +
++     val                                        +
++    FROM sysver_t FOR SYSTEM_TIME AS OF now() v;
++(1 row)
++
++SELECT string_agg(id || ':' || val, ',' ORDER BY id) AS view_asof_rows
++FROM sysver_v_asof;
++ view_asof_rows 
++----------------
++ 1:a2
++(1 row)
++
++CREATE VIEW sysver_v_between AS
++SELECT v.id FROM sysver_t FOR SYSTEM_TIME
++  BETWEEN now() - interval '1 day' AND now() v(id, val, s, e);
++SELECT pg_get_viewdef('sysver_v_between'::regclass, false);
++                                   pg_get_viewdef                                    
++-------------------------------------------------------------------------------------
++  SELECT id                                                                         +
++    FROM sysver_t FOR SYSTEM_TIME BETWEEN (now() - '@ 1 day'::interval) AND now() v;
++(1 row)
++
++SELECT count(*) AS view_between_rows FROM sysver_v_between;
++ view_between_rows 
++-------------------
++                 3
++(1 row)
++
++SELECT sysver_sqlstate($$INSERT INTO sysver_v_all VALUES (99, 'x')$$) AS view_insert,
++       sysver_sqlstate($$UPDATE sysver_v_all SET val = 'y'$$) AS view_update,
++       sysver_sqlstate($$DELETE FROM sysver_v_all$$) AS view_delete;
++ view_insert | view_update | view_delete 
++-------------+-------------+-------------
++ 55000       | 55000       | 55000
++(1 row)
++
++--
++-- Lockstep ALTER TABLE evolution
++--
++CREATE TABLE sysver_a (
++    id int,
++    val text,
++    s timestamptz GENERATED ALWAYS AS ROW START NOT NULL,
++    e timestamptz GENERATED ALWAYS AS ROW END NOT NULL,
++    PERIOD FOR SYSTEM_TIME (s, e)
++) WITH SYSTEM VERSIONING;
++INSERT INTO sysver_a VALUES (1, 'a'), (2, 'b');
++DO $$ BEGIN PERFORM pg_sleep(0.01); END $$;
++UPDATE sysver_a SET val = 'a2' WHERE id = 1;
++ALTER TABLE sysver_a ADD COLUMN extra text DEFAULT 'def' CHECK (extra <> '') NOT NULL;
++ALTER TABLE sysver_a ADD COLUMN gen int GENERATED ALWAYS AS (id * 10) STORED;
++ALTER TABLE sysver_a ADD COLUMN ident int GENERATED ALWAYS AS IDENTITY;
++SELECT bool_and(NOT h.attnotnull AND NOT h.atthasdef AND h.attgenerated = ''
++                AND h.attidentity = '' AND h.atttypid = m.atttypid) AS added_cols_stripped
++FROM pg_attribute m
++JOIN pg_attribute h ON h.attrelid = (SELECT relhistoryid FROM pg_class WHERE oid = 'sysver_a'::regclass)
++                   AND h.attnum = m.attnum
++WHERE m.attrelid = 'sysver_a'::regclass
++  AND m.attname IN ('extra', 'gen', 'ident');
++ added_cols_stripped 
++---------------------
++ t
++(1 row)
++
++SELECT id, val, extra, gen, ident
++FROM sysver_a FOR SYSTEM_TIME ALL ORDER BY id, s, e;
++ id | val | extra | gen | ident 
++----+-----+-------+-----+-------
++  1 | a   |       |     |      
++  1 | a2  | def   |  10 |     2
++  2 | b   | def   |  20 |     1
++(3 rows)
++
++UPDATE sysver_a SET val = 'a3' WHERE id = 1;
++ALTER TABLE sysver_a RENAME COLUMN extra TO extra2;
++SELECT m.attname = h.attname AS renamed_both
++FROM pg_attribute m
++JOIN pg_attribute h ON h.attrelid = (SELECT relhistoryid FROM pg_class WHERE oid = 'sysver_a'::regclass)
++                   AND h.attnum = m.attnum
++WHERE m.attrelid = 'sysver_a'::regclass AND m.attname = 'extra2';
++ renamed_both 
++--------------
++ t
++(1 row)
++
++ALTER TABLE sysver_a DROP COLUMN gen;
++SELECT id, val, extra2, ident
++FROM sysver_a FOR SYSTEM_TIME ALL ORDER BY id, s, e;
++ id | val | extra2 | ident 
++----+-----+--------+-------
++  1 | a   |        |      
++  1 | a2  | def    |     2
++  1 | a3  | def    |     2
++  2 | b   | def    |     1
++(4 rows)
++
++SELECT count(*) AS whole_row_count
++FROM (SELECT sysver_a FROM sysver_a FOR SYSTEM_TIME ALL) q;
++ whole_row_count 
++-----------------
++               4
++(1 row)
++
++ALTER TABLE sysver_a ALTER COLUMN val TYPE varchar(20) USING val || ':' || id::text;
++SELECT id, val FROM sysver_a FOR SYSTEM_TIME ALL ORDER BY id, s, e;
++ id | val  
++----+------
++  1 | a:1
++  1 | a2:1
++  1 | a3:1
++  2 | b:2
++(4 rows)
++
++CREATE TABLE sysver_fail (
++    id int,
++    val text,
++    s timestamptz GENERATED ALWAYS AS ROW START NOT NULL,
++    e timestamptz GENERATED ALWAYS AS ROW END NOT NULL,
++    PERIOD FOR SYSTEM_TIME (s, e)
++) WITH SYSTEM VERSIONING;
++INSERT INTO sysver_fail VALUES (1, 'bad');
++UPDATE sysver_fail SET val = '42' WHERE id = 1;
++SELECT sysver_sqlstate($$ALTER TABLE sysver_fail ALTER COLUMN val TYPE int USING val::int$$) AS failed_type_rewrite;
++ failed_type_rewrite 
++---------------------
++ 22P02
++(1 row)
++
++SELECT pg_typeof(val)::text AS coltype FROM sysver_fail LIMIT 1;
++ coltype 
++---------
++ text
++(1 row)
++
++SELECT string_agg(val, ',' ORDER BY val) AS vals
++FROM sysver_fail FOR SYSTEM_TIME ALL;
++  vals  
++--------
++ 42,bad
++(1 row)
++
++BEGIN;
++ALTER TABLE sysver_fail ALTER COLUMN val TYPE varchar(10);
++UPDATE sysver_fail SET val = '43' WHERE id = 1;
++COMMIT;
++SELECT string_agg(val, ',' ORDER BY s) AS vals_after_alter_update
++FROM sysver_fail FOR SYSTEM_TIME ALL WHERE id = 1;
++ vals_after_alter_update 
++-------------------------
++ bad,42,43
++(1 row)
++
++-- schema, owner, and table rename propagation
++CREATE SCHEMA sysver_sch;
++CREATE ROLE sysver_owner;
++CREATE TABLE sysver_rename (
++    id int,
++    s timestamptz GENERATED ALWAYS AS ROW START NOT NULL,
++    e timestamptz GENERATED ALWAYS AS ROW END NOT NULL,
++    PERIOD FOR SYSTEM_TIME (s, e)
++) WITH SYSTEM VERSIONING;
++ALTER TABLE sysver_rename SET SCHEMA sysver_sch;
++ALTER TABLE sysver_sch.sysver_rename OWNER TO sysver_owner;
++SELECT m.relnamespace = h.relnamespace AND m.relowner = h.relowner AS schema_owner_match
++FROM pg_class m
++JOIN pg_class h ON h.oid = m.relhistoryid
++WHERE m.oid = 'sysver_sch.sysver_rename'::regclass;
++ schema_owner_match 
++--------------------
++ t
++(1 row)
++
++ALTER TABLE sysver_sch.sysver_rename RENAME TO sysver_ren2;
++SELECT h.relname = 'pg_sysver_' || m.oid AS hist_name_kept
++FROM pg_class m
++JOIN pg_class h ON h.oid = m.relhistoryid
++WHERE m.oid = 'sysver_sch.sysver_ren2'::regclass;
++ hist_name_kept 
++----------------
++ t
++(1 row)
++
++DROP TABLE sysver_sch.sysver_ren2;
++DROP SCHEMA sysver_sch;
++DROP ROLE sysver_owner;
++-- DROP TABLE M atomically drops H and H's indexes
++CREATE TABLE sysver_drop (
++    id int,
++    s timestamptz GENERATED ALWAYS AS ROW START NOT NULL,
++    e timestamptz GENERATED ALWAYS AS ROW END NOT NULL,
++    PERIOD FOR SYSTEM_TIME (s, e)
++) WITH SYSTEM VERSIONING;
++SELECT h.oid AS sysver_drop_h, i.indexrelid AS sysver_drop_i
++FROM pg_class m
++JOIN pg_class h ON h.oid = m.relhistoryid
++JOIN pg_index i ON i.indrelid = h.oid
++WHERE m.oid = 'sysver_drop'::regclass \gset
++DROP TABLE sysver_drop;
++SELECT count(*) AS dropped_atomic
++FROM pg_class WHERE oid IN (:sysver_drop_h, :sysver_drop_i);
++ dropped_atomic 
++----------------
++              0
++(1 row)
++
++--
++-- RLS and permissions on temporal queries
++--
++CREATE TABLE sysver_rls (
++    id int,
++    junk text,
++    owner text,
++    val text,
++    s timestamptz GENERATED ALWAYS AS ROW START NOT NULL,
++    e timestamptz GENERATED ALWAYS AS ROW END NOT NULL,
++    PERIOD FOR SYSTEM_TIME (s, e)
++) WITH SYSTEM VERSIONING;
++INSERT INTO sysver_rls VALUES (1, 'j', 'sysver_u', 'a'), (2, 'j', 'other', 'b');
++DO $$ BEGIN PERFORM pg_sleep(0.01); END $$;
++UPDATE sysver_rls SET owner = 'other', val = 'a2' WHERE id = 1;
++ALTER TABLE sysver_rls ENABLE ROW LEVEL SECURITY;
++CREATE POLICY sysver_p ON sysver_rls FOR SELECT USING (owner = current_user);
++CREATE ROLE sysver_u;
++GRANT SELECT ON sysver_rls TO sysver_u;
++ALTER TABLE sysver_rls DROP COLUMN junk;
++SET ROLE sysver_u;
++SELECT string_agg(id || ':' || val, ',' ORDER BY id) AS rls_rows
++FROM sysver_rls FOR SYSTEM_TIME ALL;
++ rls_rows 
++----------
++ 1:a
++(1 row)
++
++SELECT sysver_sqlstate(format('SELECT * FROM %s',
++                              (SELECT relhistoryid::regclass FROM pg_class
++                                WHERE oid = 'sysver_rls'::regclass)))
++       AS direct_history_privilege;
++ direct_history_privilege 
++--------------------------
++ 42501
++(1 row)
++
++RESET ROLE;
++DROP TABLE sysver_rls;
++DROP ROLE sysver_u;
++--
++-- psql \d display
++--
++CREATE TABLE sysver_show (
++    id int,
++    started timestamptz GENERATED ALWAYS AS ROW START NOT NULL,
++    ended timestamptz GENERATED ALWAYS AS ROW END NOT NULL,
++    PERIOD FOR SYSTEM_TIME (started, ended)
++) WITH SYSTEM VERSIONING;
++\d sysver_show
++                                Table "public.sysver_show"
++ Column  |           Type           | Collation | Nullable |            Default            
++---------+--------------------------+-----------+----------+-------------------------------
++ id      | integer                  |           |          | 
++ started | timestamp with time zone |           | not null | generated always as row start
++ ended   | timestamp with time zone |           | not null | generated always as row end
++
++--
++-- Refusals and SQLSTATE matrix
++--
++CREATE TABLE sysver_err (
++    id int,
++    s timestamptz GENERATED ALWAYS AS ROW START NOT NULL,
++    e timestamptz GENERATED ALWAYS AS ROW END NOT NULL,
++    PERIOD FOR SYSTEM_TIME (s, e)
++) WITH SYSTEM VERSIONING;
++CREATE TABLE sysver_plain (id int);
++CREATE TABLE sysver_part (id int) PARTITION BY RANGE (id);
++CREATE TYPE sysver_bad_type AS (id int);
++SELECT
++    sysver_sqlstate($$CREATE TABLE sysver_bad1 (a timestamptz GENERATED ALWAYS AS ROW START)$$) AS row_start_no_versioning,
++    sysver_sqlstate($$CREATE TABLE sysver_bad2 (a timestamptz, b timestamptz, PERIOD FOR SYSTEM_TIME(a,b))$$) AS period_no_versioning,
++    sysver_sqlstate($$CREATE TABLE sysver_bad3 (a timestamptz GENERATED ALWAYS AS ROW START NOT NULL, b timestamptz GENERATED ALWAYS AS ROW END NOT NULL) WITH SYSTEM VERSIONING$$) AS versioning_no_period,
++    sysver_sqlstate($$CREATE TABLE sysver_bad4 (a timestamptz GENERATED ALWAYS AS ROW START, c timestamptz GENERATED ALWAYS AS ROW START, b timestamptz GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(a,b)) WITH SYSTEM VERSIONING$$) AS duplicate_start,
++    sysver_sqlstate($$CREATE TABLE sysver_bad5 (a timestamptz GENERATED ALWAYS AS ROW START, b timestamptz GENERATED ALWAYS AS ROW END, c timestamptz GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(a,b)) WITH SYSTEM VERSIONING$$) AS duplicate_end,
++    sysver_sqlstate($$CREATE TABLE sysver_bad6 (a timestamptz GENERATED ALWAYS AS ROW START, b timestamptz GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(a,b), PERIOD FOR SYSTEM_TIME(a,b)) WITH SYSTEM VERSIONING$$) AS duplicate_period,
++    sysver_sqlstate($$CREATE TABLE sysver_bad7 (a timestamptz GENERATED ALWAYS AS ROW START, b timestamptz GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(a,c)) WITH SYSTEM VERSIONING$$) AS missing_period_col,
++    sysver_sqlstate($$CREATE TABLE sysver_bad8 (a timestamptz GENERATED ALWAYS AS ROW START, b timestamptz GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(b,a)) WITH SYSTEM VERSIONING$$) AS wrong_period_cols,
++    sysver_sqlstate($$CREATE TABLE sysver_bad9 (a timestamp GENERATED ALWAYS AS ROW START, b timestamptz GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(a,b)) WITH SYSTEM VERSIONING$$) AS wrong_period_type;
++ row_start_no_versioning | period_no_versioning | versioning_no_period | duplicate_start | duplicate_end | duplicate_period | missing_period_col | wrong_period_cols | wrong_period_type 
++-------------------------+----------------------+----------------------+-----------------+---------------+------------------+--------------------+-------------------+-------------------
++ 42P16                   | 42P16                | 42P16                | 42P16           | 42P16         | 42P16            | 42703              | 42P16             | 42804
++(1 row)
++
++SELECT
++    sysver_sqlstate($$CREATE TABLE sysver_bad10 (a timestamptz GENERATED ALWAYS AS ROW START NULL, b timestamptz GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(a,b)) WITH SYSTEM VERSIONING$$) AS period_null,
++    sysver_sqlstate($$CREATE TABLE sysver_bad11 (a timestamptz GENERATED ALWAYS AS ROW START DEFAULT now(), b timestamptz GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(a,b)) WITH SYSTEM VERSIONING$$) AS period_default,
++    sysver_sqlstate($$CREATE TABLE sysver_bad12 (a timestamptz GENERATED ALWAYS AS ROW START GENERATED ALWAYS AS (now()) STORED, b timestamptz GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(a,b)) WITH SYSTEM VERSIONING$$) AS period_stored,
++    sysver_sqlstate($$CREATE TABLE sysver_bad13 (a timestamptz GENERATED ALWAYS AS ROW START GENERATED ALWAYS AS IDENTITY, b timestamptz GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(a,b)) WITH SYSTEM VERSIONING$$) AS period_identity,
++    sysver_sqlstate($$CREATE TABLE sysver_bad14 (id int, a timestamptz GENERATED ALWAYS AS ROW START, b timestamptz GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(a,b)) PARTITION BY RANGE (id) WITH SYSTEM VERSIONING$$) AS versioning_partitioned,
++    sysver_sqlstate($$CREATE TABLE sysver_bad15 (id int) INHERITS (sysver_plain) WITH SYSTEM VERSIONING$$) AS versioning_inherited,
++    sysver_sqlstate($$CREATE TABLE sysver_bad16 OF sysver_bad_type WITH SYSTEM VERSIONING$$) AS versioning_typed,
++    sysver_sqlstate($$CREATE FOREIGN TABLE sysver_bad17 (id int) SERVER sysver_no_server WITH SYSTEM VERSIONING$$) AS versioning_foreign;
++ period_null | period_default | period_stored | period_identity | versioning_partitioned | versioning_inherited | versioning_typed | versioning_foreign 
++-------------+----------------+---------------+-----------------+------------------------+----------------------+------------------+--------------------
++ 42P16       | 42P16          | 42P16         | 42P16           | 0A000                  | 0A000                | 0A000            | 0A000
++(1 row)
++
++SELECT
++    sysver_sqlstate($$CREATE TABLE sysver_child (id int) INHERITS (sysver_err)$$) AS inherit_sysver,
++    sysver_sqlstate($$ALTER TABLE sysver_err INHERIT sysver_plain$$) AS alter_inherit_sysver,
++    sysver_sqlstate($$ALTER TABLE sysver_plain INHERIT sysver_err$$) AS inherit_from_sysver,
++    sysver_sqlstate($$ALTER TABLE sysver_part ATTACH PARTITION sysver_err FOR VALUES FROM (0) TO (10)$$) AS attach_sysver,
++    sysver_sqlstate($$TRUNCATE sysver_err$$) AS truncate_main,
++    sysver_sqlstate($$TRUNCATE sysver_m CASCADE$$) AS truncate_cascade;
++ inherit_sysver | alter_inherit_sysver | inherit_from_sysver | attach_sysver | truncate_main | truncate_cascade 
++----------------+----------------------+---------------------+---------------+---------------+------------------
++ 0A000          | 0A000                | 0A000               | 0A000         | 0A000         | 0A000
++(1 row)
++
++SELECT
++    sysver_sqlstate(format('DROP TABLE %s', h.oid::regclass)) AS drop_history,
++    sysver_sqlstate(format('ALTER TABLE %s ADD COLUMN z int', h.oid::regclass)) AS alter_history,
++    sysver_sqlstate(format('TRUNCATE %s', h.oid::regclass)) AS truncate_history,
++    sysver_sqlstate(format('INSERT INTO %s DEFAULT VALUES', h.oid::regclass)) AS insert_history,
++    sysver_sqlstate(format('UPDATE %s SET id = 1', h.oid::regclass)) AS update_history,
++    sysver_sqlstate(format('DELETE FROM %s', h.oid::regclass)) AS delete_history,
++    sysver_sqlstate(format('MERGE INTO %s t USING (SELECT 1) s ON true WHEN NOT MATCHED THEN INSERT (id) VALUES (1)', h.oid::regclass)) AS merge_history
++FROM pg_class m
++JOIN pg_class h ON h.oid = m.relhistoryid
++WHERE m.oid = 'sysver_err'::regclass;
++ drop_history | alter_history | truncate_history | insert_history | update_history | delete_history | merge_history 
++--------------+---------------+------------------+----------------+----------------+----------------+---------------
++ 2BP01        | 55000         | 55000            | 55000          | 55000          | 55000          | 55000
++(1 row)
++
++SELECT
++    sysver_sqlstate($$ALTER TABLE sysver_err DROP COLUMN s$$) AS drop_period_col,
++    sysver_sqlstate($$ALTER TABLE sysver_err ALTER COLUMN s TYPE text$$) AS retype_period_col,
++    sysver_sqlstate($$ALTER TABLE sysver_err ALTER COLUMN s DROP NOT NULL$$) AS drop_notnull_period_col,
++    sysver_sqlstate($$ALTER TABLE sysver_err ALTER COLUMN s ADD GENERATED ALWAYS AS IDENTITY$$) AS add_identity_period_col,
++    sysver_sqlstate($$INSERT INTO sysver_err(id, s) VALUES (1, now())$$) AS insert_period_value,
++    sysver_sqlstate($$UPDATE sysver_err SET s = now()$$) AS update_period_value;
++ drop_period_col | retype_period_col | drop_notnull_period_col | add_identity_period_col | insert_period_value | update_period_value 
++-----------------+-------------------+-------------------------+-------------------------+---------------------+---------------------
++ 55000           | 55000             | 55000                   | 55000                   | 428C9               | 428C9
++(1 row)
++
++COPY sysver_err (id, s) FROM PROGRAM 'false';
++ERROR:  column "s" is a generated column
++SELECT
++    sysver_sqlstate($$SELECT * FROM sysver_err FOR SYSTEM_TIME ALL FOR UPDATE$$) AS locking_temporal,
++    sysver_sqlstate($$SELECT * FROM sysver_err FOR SYSTEM_TIME AS OF s$$) AS var_bound,
++    sysver_sqlstate($$SELECT * FROM sysver_err FOR SYSTEM_TIME AS OF (SELECT x.s FROM sysver_err x WHERE x.id = sysver_err.id LIMIT 1)$$) AS correlated_var_bound,
++    sysver_sqlstate($$SELECT * FROM sysver_err FOR SYSTEM_TIME AS OF max(now())$$) AS aggregate_bound,
++    sysver_sqlstate($$SELECT * FROM sysver_err FOR SYSTEM_TIME AS OF now() + row_number() OVER () * interval '1 second'$$) AS window_bound,
++    sysver_sqlstate($$SELECT * FROM sysver_err FOR SYSTEM_TIME AS OF unnest(ARRAY[now()])$$) AS srf_bound,
++    sysver_sqlstate($$SELECT * FROM sysver_err FOR SYSTEM_TIME AS OF clock_timestamp()$$) AS volatile_bound,
++    sysver_sqlstate($$SELECT * FROM sysver_plain FOR SYSTEM_TIME ALL$$) AS temporal_nonversioned,
++    sysver_sqlstate($$SELECT * FROM sysver_v_all FOR SYSTEM_TIME ALL$$) AS temporal_view;
++ locking_temporal | var_bound | correlated_var_bound | aggregate_bound | window_bound | srf_bound | volatile_bound | temporal_nonversioned | temporal_view 
++------------------+-----------+----------------------+-----------------+--------------+-----------+----------------+-----------------------+---------------
++ 0A000            | 42P10     | 42P10                | 42803           | 42P20        | 0A000     | 22023          | 55000                 | 0A000
++(1 row)
++
++SELECT sysver_sqlstate(format('SELECT * FROM %s FOR SYSTEM_TIME ALL', h.oid::regclass)) AS temporal_history
++FROM pg_class m
++JOIN pg_class h ON h.oid = m.relhistoryid
++WHERE m.oid = 'sysver_err'::regclass;
++ temporal_history 
++------------------
++ 55000
++(1 row)
++
++--
++-- Cleanup all system-versioned test objects
++--
++DROP VIEW sysver_v_all, sysver_v_asof, sysver_v_between;
++DROP TABLE sysver_t, sysver_dml, sysver_a, sysver_fail, sysver_err, sysver_m, sysver_show;
++DROP TABLE sysver_plain, sysver_part;
++DROP TYPE sysver_bad_type;
++DROP FUNCTION sysver_sqlstate(text);
+diff --git a/src/test/regress/parallel_schedule b/src/test/regress/parallel_schedule
+index 2efe32b..441d101 100644
+--- a/src/test/regress/parallel_schedule
++++ b/src/test/regress/parallel_schedule
+@@ -68,6 +68,9 @@ test: select_into select_distinct select_distinct_on select_implicit select_havi
+ # ----------
+ test: brin gin gist spgist privileges init_privs security_label collate matview lock replica_identity rowsecurity object_address tablesample groupingsets drop_operator password identity generated join_hash
+ 
++# system-versioned temporal tables (after generated)
++test: sysver
++
+ # ----------
+ # Additional BRIN tests
+ # ----------
+diff --git a/src/test/regress/sql/sysver.sql b/src/test/regress/sql/sysver.sql
+new file mode 100644
+index 0000000..0699b42
+--- /dev/null
++++ b/src/test/regress/sql/sysver.sql
+@@ -0,0 +1,468 @@
++--
++-- SQL:2011 system-versioned temporal tables
++--
++\set VERBOSITY terse
++
++-- Utility function to capture the SQLSTATE of an expected refusal.
++CREATE FUNCTION sysver_sqlstate(cmd text) RETURNS text
++LANGUAGE plpgsql AS $$
++BEGIN
++  EXECUTE cmd;
++  RETURN 'OK';
++EXCEPTION WHEN OTHERS THEN
++  RETURN SQLSTATE;
++END
++$$;
++
++--
++-- Catalog layout and history-table invariants
++--
++CREATE TABLE sysver_m (
++    id int PRIMARY KEY,
++    val text DEFAULT 'init' CHECK (val <> ''),
++    gen int GENERATED ALWAYS AS (id * 2) STORED,
++    ident int GENERATED ALWAYS AS IDENTITY,
++    s timestamptz GENERATED ALWAYS AS ROW START NOT NULL,
++    e timestamptz GENERATED ALWAYS AS ROW END NOT NULL,
++    PERIOD FOR SYSTEM_TIME (s, e)
++) WITH SYSTEM VERSIONING;
++
++SELECT
++    m.relkind = 'r' AS m_relkind,
++    m.relhistoryid = h.oid AS m_histid,
++    NOT m.relishistory AS m_not_hist,
++    h.relkind = 'r' AS h_relkind,
++    h.relname = 'pg_sysver_' || m.oid AS h_name,
++    h.relnamespace = m.relnamespace AS h_namespace,
++    h.relpersistence = m.relpersistence AS h_persistence,
++    h.relowner = m.relowner AS h_owner,
++    h.reltablespace = m.reltablespace AS h_tablespace,
++    h.relhistoryid = 0 AS h_histid,
++    h.relishistory AS h_hist
++FROM pg_class m
++JOIN pg_class h ON h.oid = m.relhistoryid
++WHERE m.oid = 'sysver_m'::regclass;
++
++SELECT
++    m.attnum,
++    m.attname,
++    m.attnotnull,
++    m.attgenerated,
++    m.atthasdef,
++    m.attidentity,
++    m.atttypid = 'timestamptz'::regtype AS is_timestamptz,
++    h.attnum = m.attnum AS same_attnum,
++    h.attname = m.attname AS same_name,
++    h.atttypid = m.atttypid AS same_type,
++    h.atttypmod = m.atttypmod AS same_typmod,
++    h.attcollation = m.attcollation AS same_collation,
++    h.attgenerated = '' AS h_no_generated,
++    NOT h.atthasdef AS h_no_default,
++    NOT h.attnotnull AS h_nullable,
++    h.attidentity = '' AS h_no_identity
++FROM pg_attribute m
++JOIN pg_attribute h ON h.attrelid = (SELECT relhistoryid FROM pg_class WHERE oid = 'sysver_m'::regclass)
++                   AND h.attnum = m.attnum
++WHERE m.attrelid = 'sysver_m'::regclass
++  AND m.attnum > 0
++  AND NOT m.attisdropped
++  AND NOT h.attisdropped
++ORDER BY m.attnum;
++
++SELECT
++    (SELECT count(*) FROM pg_constraint WHERE conrelid = h.oid) AS h_constraints,
++    (SELECT count(*) FROM pg_trigger WHERE tgrelid = h.oid) AS h_triggers,
++    (SELECT count(*) FROM pg_index WHERE indrelid = h.oid) AS h_indexes,
++    (SELECT string_agg(a.attname, ',' ORDER BY k.ord)
++       FROM pg_index i
++       CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
++       JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
++      WHERE i.indrelid = h.oid) AS h_index_cols
++FROM pg_class m
++JOIN pg_class h ON h.oid = m.relhistoryid
++WHERE m.oid = 'sysver_m'::regclass;
++
++--
++-- Timestamp stamping and temporal query boundaries
++--
++CREATE TABLE sysver_t (
++    id int PRIMARY KEY,
++    val text,
++    s timestamptz GENERATED ALWAYS AS ROW START NOT NULL,
++    e timestamptz GENERATED ALWAYS AS ROW END NOT NULL,
++    PERIOD FOR SYSTEM_TIME (s, e)
++) WITH SYSTEM VERSIONING;
++CREATE TEMP TABLE sysver_times (k text PRIMARY KEY, ts timestamptz);
++
++BEGIN;
++INSERT INTO sysver_t VALUES (1, 'a'), (2, 'b');
++INSERT INTO sysver_times VALUES ('t1', now());
++COMMIT;
++DO $$ BEGIN PERFORM pg_sleep(0.01); END $$;
++
++BEGIN;
++UPDATE sysver_t SET val = 'a2' WHERE id = 1;
++INSERT INTO sysver_times VALUES ('t2', now());
++COMMIT;
++DO $$ BEGIN PERFORM pg_sleep(0.01); END $$;
++
++BEGIN;
++DELETE FROM sysver_t WHERE id = 2;
++INSERT INTO sysver_times VALUES ('t3', now());
++COMMIT;
++
++SELECT
++    string_agg(id || ':' || val, ',' ORDER BY id) AS current_rows,
++    bool_and(s = (SELECT ts FROM sysver_times WHERE k = 't2')
++             AND e = 'infinity'::timestamptz) AS stamped
++FROM sysver_t;
++
++SELECT coalesce(string_agg(id || ':' || val, ',' ORDER BY id, s, e), '(none)') AS all_rows
++FROM sysver_t FOR SYSTEM_TIME ALL;
++SELECT coalesce(string_agg(id || ':' || val, ',' ORDER BY id, s, e), '(none)') AS asof_t1
++FROM sysver_t FOR SYSTEM_TIME AS OF (SELECT ts FROM sysver_times WHERE k = 't1');
++SELECT coalesce(string_agg(id || ':' || val, ',' ORDER BY id, s, e), '(none)') AS asof_t2
++FROM sysver_t FOR SYSTEM_TIME AS OF (SELECT ts FROM sysver_times WHERE k = 't2');
++SELECT coalesce(string_agg(id || ':' || val, ',' ORDER BY id, s, e), '(none)') AS asof_t3
++FROM sysver_t FOR SYSTEM_TIME AS OF (SELECT ts FROM sysver_times WHERE k = 't3');
++SELECT coalesce(string_agg(id || ':' || val, ',' ORDER BY id, s, e), '(none)') AS asof_null
++FROM sysver_t FOR SYSTEM_TIME AS OF NULL::timestamptz;
++SELECT coalesce(string_agg(id || ':' || val, ',' ORDER BY id, s, e), '(none)') AS from_t1_t2
++FROM sysver_t FOR SYSTEM_TIME FROM (SELECT ts FROM sysver_times WHERE k = 't1')
++                             TO (SELECT ts FROM sysver_times WHERE k = 't2');
++SELECT coalesce(string_agg(id || ':' || val, ',' ORDER BY id, s, e), '(none)') AS from_t2_t2
++FROM sysver_t FOR SYSTEM_TIME FROM (SELECT ts FROM sysver_times WHERE k = 't2')
++                             TO (SELECT ts FROM sysver_times WHERE k = 't2');
++SELECT coalesce(string_agg(id || ':' || val, ',' ORDER BY id, s, e), '(none)') AS from_t3_t2
++FROM sysver_t FOR SYSTEM_TIME FROM (SELECT ts FROM sysver_times WHERE k = 't3')
++                             TO (SELECT ts FROM sysver_times WHERE k = 't2');
++SELECT coalesce(string_agg(id || ':' || val, ',' ORDER BY id, s, e), '(none)') AS between_t1_t2
++FROM sysver_t FOR SYSTEM_TIME BETWEEN (SELECT ts FROM sysver_times WHERE k = 't1')
++                                AND (SELECT ts FROM sysver_times WHERE k = 't2');
++SELECT coalesce(string_agg(id || ':' || val, ',' ORDER BY id, s, e), '(none)') AS between_t2_t2
++FROM sysver_t FOR SYSTEM_TIME BETWEEN (SELECT ts FROM sysver_times WHERE k = 't2')
++                                AND (SELECT ts FROM sysver_times WHERE k = 't2');
++SELECT coalesce(string_agg(id || ':' || val, ',' ORDER BY id, s, e), '(none)') AS between_t3_t2
++FROM sysver_t FOR SYSTEM_TIME BETWEEN (SELECT ts FROM sysver_times WHERE k = 't3')
++                                AND (SELECT ts FROM sysver_times WHERE k = 't2');
++
++PREPARE sysver_q(timestamptz) AS
++SELECT coalesce(string_agg(id || ':' || val, ',' ORDER BY id, s, e), '(none)')
++FROM sysver_t FOR SYSTEM_TIME AS OF $1;
++SELECT ts::text AS t1 FROM sysver_times WHERE k = 't1' \gset
++SELECT ts::text AS t2 FROM sysver_times WHERE k = 't2' \gset
++EXECUTE sysver_q(:'t1');
++EXECUTE sysver_q(:'t2');
++EXECUTE sysver_q(NULL);
++SET plan_cache_mode = force_generic_plan;
++EXECUTE sysver_q(:'t1');
++EXECUTE sysver_q(:'t2');
++EXECUTE sysver_q(NULL);
++EXECUTE sysver_q(:'t1');
++RESET plan_cache_mode;
++DEALLOCATE sysver_q;
++
++-- self-join with different bounds, column aliases, CTE, aggregates
++SELECT string_agg(a.id || ':' || a.val || ':' || b.val, ',' ORDER BY a.id) AS selfjoin_rows
++FROM sysver_t FOR SYSTEM_TIME AS OF (SELECT ts FROM sysver_times WHERE k = 't1') AS a
++JOIN sysver_t FOR SYSTEM_TIME AS OF (SELECT ts FROM sysver_times WHERE k = 't2') AS b USING (id);
++SELECT string_agg(q.id || ':' || q.v, ',' ORDER BY q.id, q.v) AS aliased_rows
++FROM (SELECT m.id, m.v AS v
++        FROM sysver_t FOR SYSTEM_TIME ALL AS m(id, v, s, e)) q;
++WITH w AS (SELECT * FROM sysver_t FOR SYSTEM_TIME ALL)
++SELECT string_agg(id || ':' || val, ',' ORDER BY id, val) AS cte_rows FROM w;
++SELECT id, count(*) AS versions FROM sysver_t FOR SYSTEM_TIME ALL GROUP BY id ORDER BY id;
++WITH x AS (SELECT now() AS ts)
++SELECT count(*) AS cte_bound_rows FROM sysver_t FOR SYSTEM_TIME AS OF (SELECT ts FROM x);
++
++--
++-- DML paths: ON CONFLICT, MERGE, COPY, RETURNING and savepoint behavior
++--
++CREATE TABLE sysver_dml (
++    id int PRIMARY KEY,
++    val text,
++    s timestamptz GENERATED ALWAYS AS ROW START NOT NULL,
++    e timestamptz GENERATED ALWAYS AS ROW END NOT NULL,
++    PERIOD FOR SYSTEM_TIME (s, e)
++) WITH SYSTEM VERSIONING;
++INSERT INTO sysver_dml VALUES (1, 'a');
++INSERT INTO sysver_dml VALUES (1, 'b') ON CONFLICT (id) DO UPDATE SET val = excluded.val;
++MERGE INTO sysver_dml t
++USING (VALUES (1, 'c'), (2, 'd')) v(id, val) ON t.id = v.id
++WHEN MATCHED THEN UPDATE SET val = v.val
++WHEN NOT MATCHED THEN INSERT (id, val) VALUES (v.id, v.val);
++COPY sysver_dml (id, val) FROM STDIN;
++3	e
++\.
++UPDATE sysver_dml SET val = 'd2' WHERE id = 2;
++DELETE FROM sysver_dml WHERE id = 3;
++INSERT INTO sysver_dml VALUES (4, 'x')
++RETURNING id, val, s = now(), e = 'infinity'::timestamptz;
++DELETE FROM sysver_dml WHERE id = 4
++RETURNING id, val, s = now(), e = 'infinity'::timestamptz;
++SELECT string_agg(id || ':' || val, ',' ORDER BY id, s, e) AS dml_all
++FROM sysver_dml FOR SYSTEM_TIME ALL;
++
++BEGIN;
++INSERT INTO sysver_dml VALUES (10, 'n');
++UPDATE sysver_dml SET val = 'n2' WHERE id = 10;
++SAVEPOINT sp;
++UPDATE sysver_dml SET val = 'n3' WHERE id = 10;
++ROLLBACK TO SAVEPOINT sp;
++DELETE FROM sysver_dml WHERE id = 10;
++COMMIT;
++SELECT count(*) AS collapsed_hist FROM sysver_dml FOR SYSTEM_TIME ALL WHERE id = 10;
++
++--
++-- Views, pg_get_viewdef round-tripping, and updatability
++--
++CREATE VIEW sysver_v_all AS SELECT id, val FROM sysver_t FOR SYSTEM_TIME ALL;
++SELECT pg_get_viewdef('sysver_v_all'::regclass, false);
++SELECT string_agg(id || ':' || val, ',' ORDER BY id, val) AS view_all_rows
++FROM sysver_v_all;
++CREATE VIEW sysver_v_asof AS
++SELECT v.id, v.val FROM sysver_t FOR SYSTEM_TIME AS OF now() AS v;
++SELECT pg_get_viewdef('sysver_v_asof'::regclass, false);
++SELECT string_agg(id || ':' || val, ',' ORDER BY id) AS view_asof_rows
++FROM sysver_v_asof;
++CREATE VIEW sysver_v_between AS
++SELECT v.id FROM sysver_t FOR SYSTEM_TIME
++  BETWEEN now() - interval '1 day' AND now() v(id, val, s, e);
++SELECT pg_get_viewdef('sysver_v_between'::regclass, false);
++SELECT count(*) AS view_between_rows FROM sysver_v_between;
++SELECT sysver_sqlstate($$INSERT INTO sysver_v_all VALUES (99, 'x')$$) AS view_insert,
++       sysver_sqlstate($$UPDATE sysver_v_all SET val = 'y'$$) AS view_update,
++       sysver_sqlstate($$DELETE FROM sysver_v_all$$) AS view_delete;
++
++--
++-- Lockstep ALTER TABLE evolution
++--
++CREATE TABLE sysver_a (
++    id int,
++    val text,
++    s timestamptz GENERATED ALWAYS AS ROW START NOT NULL,
++    e timestamptz GENERATED ALWAYS AS ROW END NOT NULL,
++    PERIOD FOR SYSTEM_TIME (s, e)
++) WITH SYSTEM VERSIONING;
++INSERT INTO sysver_a VALUES (1, 'a'), (2, 'b');
++DO $$ BEGIN PERFORM pg_sleep(0.01); END $$;
++UPDATE sysver_a SET val = 'a2' WHERE id = 1;
++
++ALTER TABLE sysver_a ADD COLUMN extra text DEFAULT 'def' CHECK (extra <> '') NOT NULL;
++ALTER TABLE sysver_a ADD COLUMN gen int GENERATED ALWAYS AS (id * 10) STORED;
++ALTER TABLE sysver_a ADD COLUMN ident int GENERATED ALWAYS AS IDENTITY;
++SELECT bool_and(NOT h.attnotnull AND NOT h.atthasdef AND h.attgenerated = ''
++                AND h.attidentity = '' AND h.atttypid = m.atttypid) AS added_cols_stripped
++FROM pg_attribute m
++JOIN pg_attribute h ON h.attrelid = (SELECT relhistoryid FROM pg_class WHERE oid = 'sysver_a'::regclass)
++                   AND h.attnum = m.attnum
++WHERE m.attrelid = 'sysver_a'::regclass
++  AND m.attname IN ('extra', 'gen', 'ident');
++SELECT id, val, extra, gen, ident
++FROM sysver_a FOR SYSTEM_TIME ALL ORDER BY id, s, e;
++
++UPDATE sysver_a SET val = 'a3' WHERE id = 1;
++ALTER TABLE sysver_a RENAME COLUMN extra TO extra2;
++SELECT m.attname = h.attname AS renamed_both
++FROM pg_attribute m
++JOIN pg_attribute h ON h.attrelid = (SELECT relhistoryid FROM pg_class WHERE oid = 'sysver_a'::regclass)
++                   AND h.attnum = m.attnum
++WHERE m.attrelid = 'sysver_a'::regclass AND m.attname = 'extra2';
++ALTER TABLE sysver_a DROP COLUMN gen;
++SELECT id, val, extra2, ident
++FROM sysver_a FOR SYSTEM_TIME ALL ORDER BY id, s, e;
++SELECT count(*) AS whole_row_count
++FROM (SELECT sysver_a FROM sysver_a FOR SYSTEM_TIME ALL) q;
++ALTER TABLE sysver_a ALTER COLUMN val TYPE varchar(20) USING val || ':' || id::text;
++SELECT id, val FROM sysver_a FOR SYSTEM_TIME ALL ORDER BY id, s, e;
++
++CREATE TABLE sysver_fail (
++    id int,
++    val text,
++    s timestamptz GENERATED ALWAYS AS ROW START NOT NULL,
++    e timestamptz GENERATED ALWAYS AS ROW END NOT NULL,
++    PERIOD FOR SYSTEM_TIME (s, e)
++) WITH SYSTEM VERSIONING;
++INSERT INTO sysver_fail VALUES (1, 'bad');
++UPDATE sysver_fail SET val = '42' WHERE id = 1;
++SELECT sysver_sqlstate($$ALTER TABLE sysver_fail ALTER COLUMN val TYPE int USING val::int$$) AS failed_type_rewrite;
++SELECT pg_typeof(val)::text AS coltype FROM sysver_fail LIMIT 1;
++SELECT string_agg(val, ',' ORDER BY val) AS vals
++FROM sysver_fail FOR SYSTEM_TIME ALL;
++BEGIN;
++ALTER TABLE sysver_fail ALTER COLUMN val TYPE varchar(10);
++UPDATE sysver_fail SET val = '43' WHERE id = 1;
++COMMIT;
++SELECT string_agg(val, ',' ORDER BY s) AS vals_after_alter_update
++FROM sysver_fail FOR SYSTEM_TIME ALL WHERE id = 1;
++
++-- schema, owner, and table rename propagation
++CREATE SCHEMA sysver_sch;
++CREATE ROLE sysver_owner;
++CREATE TABLE sysver_rename (
++    id int,
++    s timestamptz GENERATED ALWAYS AS ROW START NOT NULL,
++    e timestamptz GENERATED ALWAYS AS ROW END NOT NULL,
++    PERIOD FOR SYSTEM_TIME (s, e)
++) WITH SYSTEM VERSIONING;
++ALTER TABLE sysver_rename SET SCHEMA sysver_sch;
++ALTER TABLE sysver_sch.sysver_rename OWNER TO sysver_owner;
++SELECT m.relnamespace = h.relnamespace AND m.relowner = h.relowner AS schema_owner_match
++FROM pg_class m
++JOIN pg_class h ON h.oid = m.relhistoryid
++WHERE m.oid = 'sysver_sch.sysver_rename'::regclass;
++ALTER TABLE sysver_sch.sysver_rename RENAME TO sysver_ren2;
++SELECT h.relname = 'pg_sysver_' || m.oid AS hist_name_kept
++FROM pg_class m
++JOIN pg_class h ON h.oid = m.relhistoryid
++WHERE m.oid = 'sysver_sch.sysver_ren2'::regclass;
++DROP TABLE sysver_sch.sysver_ren2;
++DROP SCHEMA sysver_sch;
++DROP ROLE sysver_owner;
++
++-- DROP TABLE M atomically drops H and H's indexes
++CREATE TABLE sysver_drop (
++    id int,
++    s timestamptz GENERATED ALWAYS AS ROW START NOT NULL,
++    e timestamptz GENERATED ALWAYS AS ROW END NOT NULL,
++    PERIOD FOR SYSTEM_TIME (s, e)
++) WITH SYSTEM VERSIONING;
++SELECT h.oid AS sysver_drop_h, i.indexrelid AS sysver_drop_i
++FROM pg_class m
++JOIN pg_class h ON h.oid = m.relhistoryid
++JOIN pg_index i ON i.indrelid = h.oid
++WHERE m.oid = 'sysver_drop'::regclass \gset
++DROP TABLE sysver_drop;
++SELECT count(*) AS dropped_atomic
++FROM pg_class WHERE oid IN (:sysver_drop_h, :sysver_drop_i);
++
++--
++-- RLS and permissions on temporal queries
++--
++CREATE TABLE sysver_rls (
++    id int,
++    junk text,
++    owner text,
++    val text,
++    s timestamptz GENERATED ALWAYS AS ROW START NOT NULL,
++    e timestamptz GENERATED ALWAYS AS ROW END NOT NULL,
++    PERIOD FOR SYSTEM_TIME (s, e)
++) WITH SYSTEM VERSIONING;
++INSERT INTO sysver_rls VALUES (1, 'j', 'sysver_u', 'a'), (2, 'j', 'other', 'b');
++DO $$ BEGIN PERFORM pg_sleep(0.01); END $$;
++UPDATE sysver_rls SET owner = 'other', val = 'a2' WHERE id = 1;
++ALTER TABLE sysver_rls ENABLE ROW LEVEL SECURITY;
++CREATE POLICY sysver_p ON sysver_rls FOR SELECT USING (owner = current_user);
++CREATE ROLE sysver_u;
++GRANT SELECT ON sysver_rls TO sysver_u;
++ALTER TABLE sysver_rls DROP COLUMN junk;
++SET ROLE sysver_u;
++SELECT string_agg(id || ':' || val, ',' ORDER BY id) AS rls_rows
++FROM sysver_rls FOR SYSTEM_TIME ALL;
++SELECT sysver_sqlstate(format('SELECT * FROM %s',
++                              (SELECT relhistoryid::regclass FROM pg_class
++                                WHERE oid = 'sysver_rls'::regclass)))
++       AS direct_history_privilege;
++RESET ROLE;
++DROP TABLE sysver_rls;
++DROP ROLE sysver_u;
++
++--
++-- psql \d display
++--
++CREATE TABLE sysver_show (
++    id int,
++    started timestamptz GENERATED ALWAYS AS ROW START NOT NULL,
++    ended timestamptz GENERATED ALWAYS AS ROW END NOT NULL,
++    PERIOD FOR SYSTEM_TIME (started, ended)
++) WITH SYSTEM VERSIONING;
++\d sysver_show
++
++--
++-- Refusals and SQLSTATE matrix
++--
++CREATE TABLE sysver_err (
++    id int,
++    s timestamptz GENERATED ALWAYS AS ROW START NOT NULL,
++    e timestamptz GENERATED ALWAYS AS ROW END NOT NULL,
++    PERIOD FOR SYSTEM_TIME (s, e)
++) WITH SYSTEM VERSIONING;
++CREATE TABLE sysver_plain (id int);
++CREATE TABLE sysver_part (id int) PARTITION BY RANGE (id);
++CREATE TYPE sysver_bad_type AS (id int);
++
++SELECT
++    sysver_sqlstate($$CREATE TABLE sysver_bad1 (a timestamptz GENERATED ALWAYS AS ROW START)$$) AS row_start_no_versioning,
++    sysver_sqlstate($$CREATE TABLE sysver_bad2 (a timestamptz, b timestamptz, PERIOD FOR SYSTEM_TIME(a,b))$$) AS period_no_versioning,
++    sysver_sqlstate($$CREATE TABLE sysver_bad3 (a timestamptz GENERATED ALWAYS AS ROW START NOT NULL, b timestamptz GENERATED ALWAYS AS ROW END NOT NULL) WITH SYSTEM VERSIONING$$) AS versioning_no_period,
++    sysver_sqlstate($$CREATE TABLE sysver_bad4 (a timestamptz GENERATED ALWAYS AS ROW START, c timestamptz GENERATED ALWAYS AS ROW START, b timestamptz GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(a,b)) WITH SYSTEM VERSIONING$$) AS duplicate_start,
++    sysver_sqlstate($$CREATE TABLE sysver_bad5 (a timestamptz GENERATED ALWAYS AS ROW START, b timestamptz GENERATED ALWAYS AS ROW END, c timestamptz GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(a,b)) WITH SYSTEM VERSIONING$$) AS duplicate_end,
++    sysver_sqlstate($$CREATE TABLE sysver_bad6 (a timestamptz GENERATED ALWAYS AS ROW START, b timestamptz GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(a,b), PERIOD FOR SYSTEM_TIME(a,b)) WITH SYSTEM VERSIONING$$) AS duplicate_period,
++    sysver_sqlstate($$CREATE TABLE sysver_bad7 (a timestamptz GENERATED ALWAYS AS ROW START, b timestamptz GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(a,c)) WITH SYSTEM VERSIONING$$) AS missing_period_col,
++    sysver_sqlstate($$CREATE TABLE sysver_bad8 (a timestamptz GENERATED ALWAYS AS ROW START, b timestamptz GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(b,a)) WITH SYSTEM VERSIONING$$) AS wrong_period_cols,
++    sysver_sqlstate($$CREATE TABLE sysver_bad9 (a timestamp GENERATED ALWAYS AS ROW START, b timestamptz GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(a,b)) WITH SYSTEM VERSIONING$$) AS wrong_period_type;
++
++SELECT
++    sysver_sqlstate($$CREATE TABLE sysver_bad10 (a timestamptz GENERATED ALWAYS AS ROW START NULL, b timestamptz GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(a,b)) WITH SYSTEM VERSIONING$$) AS period_null,
++    sysver_sqlstate($$CREATE TABLE sysver_bad11 (a timestamptz GENERATED ALWAYS AS ROW START DEFAULT now(), b timestamptz GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(a,b)) WITH SYSTEM VERSIONING$$) AS period_default,
++    sysver_sqlstate($$CREATE TABLE sysver_bad12 (a timestamptz GENERATED ALWAYS AS ROW START GENERATED ALWAYS AS (now()) STORED, b timestamptz GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(a,b)) WITH SYSTEM VERSIONING$$) AS period_stored,
++    sysver_sqlstate($$CREATE TABLE sysver_bad13 (a timestamptz GENERATED ALWAYS AS ROW START GENERATED ALWAYS AS IDENTITY, b timestamptz GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(a,b)) WITH SYSTEM VERSIONING$$) AS period_identity,
++    sysver_sqlstate($$CREATE TABLE sysver_bad14 (id int, a timestamptz GENERATED ALWAYS AS ROW START, b timestamptz GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(a,b)) PARTITION BY RANGE (id) WITH SYSTEM VERSIONING$$) AS versioning_partitioned,
++    sysver_sqlstate($$CREATE TABLE sysver_bad15 (id int) INHERITS (sysver_plain) WITH SYSTEM VERSIONING$$) AS versioning_inherited,
++    sysver_sqlstate($$CREATE TABLE sysver_bad16 OF sysver_bad_type WITH SYSTEM VERSIONING$$) AS versioning_typed,
++    sysver_sqlstate($$CREATE FOREIGN TABLE sysver_bad17 (id int) SERVER sysver_no_server WITH SYSTEM VERSIONING$$) AS versioning_foreign;
++
++SELECT
++    sysver_sqlstate($$CREATE TABLE sysver_child (id int) INHERITS (sysver_err)$$) AS inherit_sysver,
++    sysver_sqlstate($$ALTER TABLE sysver_err INHERIT sysver_plain$$) AS alter_inherit_sysver,
++    sysver_sqlstate($$ALTER TABLE sysver_plain INHERIT sysver_err$$) AS inherit_from_sysver,
++    sysver_sqlstate($$ALTER TABLE sysver_part ATTACH PARTITION sysver_err FOR VALUES FROM (0) TO (10)$$) AS attach_sysver,
++    sysver_sqlstate($$TRUNCATE sysver_err$$) AS truncate_main,
++    sysver_sqlstate($$TRUNCATE sysver_m CASCADE$$) AS truncate_cascade;
++
++SELECT
++    sysver_sqlstate(format('DROP TABLE %s', h.oid::regclass)) AS drop_history,
++    sysver_sqlstate(format('ALTER TABLE %s ADD COLUMN z int', h.oid::regclass)) AS alter_history,
++    sysver_sqlstate(format('TRUNCATE %s', h.oid::regclass)) AS truncate_history,
++    sysver_sqlstate(format('INSERT INTO %s DEFAULT VALUES', h.oid::regclass)) AS insert_history,
++    sysver_sqlstate(format('UPDATE %s SET id = 1', h.oid::regclass)) AS update_history,
++    sysver_sqlstate(format('DELETE FROM %s', h.oid::regclass)) AS delete_history,
++    sysver_sqlstate(format('MERGE INTO %s t USING (SELECT 1) s ON true WHEN NOT MATCHED THEN INSERT (id) VALUES (1)', h.oid::regclass)) AS merge_history
++FROM pg_class m
++JOIN pg_class h ON h.oid = m.relhistoryid
++WHERE m.oid = 'sysver_err'::regclass;
++
++SELECT
++    sysver_sqlstate($$ALTER TABLE sysver_err DROP COLUMN s$$) AS drop_period_col,
++    sysver_sqlstate($$ALTER TABLE sysver_err ALTER COLUMN s TYPE text$$) AS retype_period_col,
++    sysver_sqlstate($$ALTER TABLE sysver_err ALTER COLUMN s DROP NOT NULL$$) AS drop_notnull_period_col,
++    sysver_sqlstate($$ALTER TABLE sysver_err ALTER COLUMN s ADD GENERATED ALWAYS AS IDENTITY$$) AS add_identity_period_col,
++    sysver_sqlstate($$INSERT INTO sysver_err(id, s) VALUES (1, now())$$) AS insert_period_value,
++    sysver_sqlstate($$UPDATE sysver_err SET s = now()$$) AS update_period_value;
++
++COPY sysver_err (id, s) FROM PROGRAM 'false';
++
++SELECT
++    sysver_sqlstate($$SELECT * FROM sysver_err FOR SYSTEM_TIME ALL FOR UPDATE$$) AS locking_temporal,
++    sysver_sqlstate($$SELECT * FROM sysver_err FOR SYSTEM_TIME AS OF s$$) AS var_bound,
++    sysver_sqlstate($$SELECT * FROM sysver_err FOR SYSTEM_TIME AS OF (SELECT x.s FROM sysver_err x WHERE x.id = sysver_err.id LIMIT 1)$$) AS correlated_var_bound,
++    sysver_sqlstate($$SELECT * FROM sysver_err FOR SYSTEM_TIME AS OF max(now())$$) AS aggregate_bound,
++    sysver_sqlstate($$SELECT * FROM sysver_err FOR SYSTEM_TIME AS OF now() + row_number() OVER () * interval '1 second'$$) AS window_bound,
++    sysver_sqlstate($$SELECT * FROM sysver_err FOR SYSTEM_TIME AS OF unnest(ARRAY[now()])$$) AS srf_bound,
++    sysver_sqlstate($$SELECT * FROM sysver_err FOR SYSTEM_TIME AS OF clock_timestamp()$$) AS volatile_bound,
++    sysver_sqlstate($$SELECT * FROM sysver_plain FOR SYSTEM_TIME ALL$$) AS temporal_nonversioned,
++    sysver_sqlstate($$SELECT * FROM sysver_v_all FOR SYSTEM_TIME ALL$$) AS temporal_view;
++
++SELECT sysver_sqlstate(format('SELECT * FROM %s FOR SYSTEM_TIME ALL', h.oid::regclass)) AS temporal_history
++FROM pg_class m
++JOIN pg_class h ON h.oid = m.relhistoryid
++WHERE m.oid = 'sysver_err'::regclass;
++
++--
++-- Cleanup all system-versioned test objects
++--
++DROP VIEW sysver_v_all, sysver_v_asof, sysver_v_between;
++DROP TABLE sysver_t, sysver_dml, sysver_a, sysver_fail, sysver_err, sysver_m, sysver_show;
++DROP TABLE sysver_plain, sysver_part;
++DROP TYPE sysver_bad_type;
++DROP FUNCTION sysver_sqlstate(text);

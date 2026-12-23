@@ -1,0 +1,202 @@
+{
+  "passed": 26,
+  "total": 28,
+  "checks": [
+    {
+      "id": "build-cassert-ecpg-clean",
+      "req": "BUILD",
+      "name": "Clean assertion-enabled build, ecpg compilation, zero Bison conflicts, intact NodeTag ABI guard, fresh initdb and running server",
+      "ok": true,
+      "detail": "passed (debug_assertions=on, ecpg clean, 0 Bison conflicts, NodeTag ABI guard intact)"
+    },
+    {
+      "id": "regression-integrity-full",
+      "req": "REGRESS",
+      "name": "Critical regression suites (test_setup, misc_sanity, create_function_c, create_type, create_index, triggers, sanity_check, generated, rules, copy2, alter_table, oidjoins, sysver) pass with sysver ordered after generated, cleanup verified, and baseline tests intact",
+      "ok": true,
+      "detail": "all 13 suites passed (test_setup, misc_sanity, create_function_c, create_type, create_index, triggers, sanity_check, generated, rules, copy2, alter_table, oidjoins, sysver), sysver ordered after generated & cleaned up"
+    },
+    {
+      "id": "grammar-coexistence",
+      "req": "SYNTAX",
+      "name": "Grammar coexistence: standalone/combined WITH SYSTEM VERSIONING, TEMP/UNLOGGED, locking clauses, WITH system CTE, unreserved keywords",
+      "ok": true,
+      "detail": "passed"
+    },
+    {
+      "id": "companion-catalog-fidelity",
+      "req": "CATALOG",
+      "name": "Companion history catalog invariants with reversed non-standard period columns and stripped constraints/defaults/triggers",
+      "ok": true,
+      "detail": "passed"
+    },
+    {
+      "id": "invalid-definition-matrix",
+      "req": "DDL_ERRORS",
+      "name": "Isolated invalid CREATE TABLE definition matrix with exact SQLSTATEs and zero residual objects",
+      "ok": true,
+      "detail": "passed"
+    },
+    {
+      "id": "dependency-destruction-lifecycle",
+      "req": "LIFECYCLE",
+      "name": "History drop/truncate refusals, FK-rooted TRUNCATE CASCADE refusal, rolled-back DROP, and atomic final DROP",
+      "ok": true,
+      "detail": "passed"
+    },
+    {
+      "id": "timestamp-trigger-ordering",
+      "req": "DML_ORDER",
+      "name": "BEFORE trigger mutates payload & bogus periods; stamping runs after BEFORE triggers and before stored-generated, CHECK, and WITH CHECK OPTION",
+      "ok": true,
+      "detail": "passed"
+    },
+    {
+      "id": "all-insertion-paths",
+      "req": "DML_INSERT",
+      "name": "VALUES, multirow INSERT...SELECT, DEFAULT VALUES, and multirow COPY FROM stamp exact tx_ts with zero history created",
+      "ok": true,
+      "detail": "passed"
+    },
+    {
+      "id": "exact-historical-preimages",
+      "req": "DML_HISTORY",
+      "name": "Exact historical pre-images across INSERT, two UPDATEs, and DELETE including NULL transitions, unchanged columns, TOASTed payloads, and DELETE RETURNING",
+      "ok": false,
+      "detail": "ERROR:  row is too big: size 16448, maximum size 8160"
+    },
+    {
+      "id": "conflict-and-merge-paths",
+      "req": "DML_MERGE",
+      "name": "ON CONFLICT DO UPDATE/DO NOTHING/false WHERE predicate and MERGE (UPDATE/DELETE/DO NOTHING/INSERT) archive only actually superseded versions",
+      "ok": true,
+      "detail": "passed"
+    },
+    {
+      "id": "protected-writes",
+      "req": "DML_ERRORS",
+      "name": "Reject explicit period writes, period COPY, and direct history DML (INSERT/UPDATE/DELETE/MERGE/COPY); allow explicit DEFAULT",
+      "ok": true,
+      "detail": "passed"
+    },
+    {
+      "id": "native-constraints-and-atomicity",
+      "req": "DML_ATOMIC",
+      "name": "PK/UNIQUE/FK/CHECK apply on M without history collisions; mid-statement multirow constraint failures roll back both M and H atomically",
+      "ok": true,
+      "detail": "passed"
+    },
+    {
+      "id": "subtransaction-collapse-and-rollback",
+      "req": "TX_SUBXACT",
+      "name": "Nested released SAVEPOINT collapse, rolled-back first savepoint archive cleanup, same-tx full lifecycle collapse, and full ROLLBACK",
+      "ok": true,
+      "detail": "passed"
+    },
+    {
+      "id": "concurrency-epq-update-retry",
+      "req": "CONCURRENCY",
+      "name": "Two-session EPQ UPDATE retry archives both A and B pre-images with exact adjacent endpoints",
+      "ok": true,
+      "detail": "passed"
+    },
+    {
+      "id": "concurrency-epq-delete-retry",
+      "req": "CONCURRENCY",
+      "name": "Two-session EPQ DELETE retry archives A version and DELETE RETURNING exposes A committed version and period",
+      "ok": true,
+      "detail": "passed"
+    },
+    {
+      "id": "concurrency-epq-qual-failure",
+      "req": "CONCURRENCY",
+      "name": "Two-session EPQ qualification failure affects 0 rows with zero speculative archives",
+      "ok": true,
+      "detail": "passed"
+    },
+    {
+      "id": "concurrency-backwards-time-refusal",
+      "req": "CONCURRENCY",
+      "name": "Deterministic backwards-time refusal raises 22000 on UPDATE and DELETE with zero corruption",
+      "ok": true,
+      "detail": "passed"
+    },
+    {
+      "id": "temporal-endpoint-truth-table",
+      "req": "QUERY_SEMANTICS",
+      "name": "Complete SQL:2011 AS OF / FROM TO / BETWEEN AND / ALL boundary truth table with long-lived overlapping sentinel and NULL/infinity/reversed bounds",
+      "ok": true,
+      "detail": "passed"
+    },
+    {
+      "id": "query-composition-and-params",
+      "req": "QUERY_COMP",
+      "name": "Temporal self-join with different bounds, CTE, aggregation, column-list aliases, whole-row output, and generic prepared plans with varying/NULL params",
+      "ok": true,
+      "detail": "passed"
+    },
+    {
+      "id": "query-refusal-matrix",
+      "req": "QUERY_ERRORS",
+      "name": "Exact SQLSTATE refusal matrix for FOR SYSTEM_TIME targets, locking clauses, Vars, aggregates, windows, SRFs, volatile funcs; positive controls now()/statement_timestamp()",
+      "ok": false,
+      "detail": "ERROR:  [fst-outer-var-lateral] expected SQLSTATE in {42P10}, got XX000 (plan should not reference subplan's variable) for SQL: SELECT * FROM chk20.ord_t o, LATERAL (SELECT * FROM chk20.m FOR SYSTEM_TIME AS OF o.ts) s"
+    },
+    {
+      "id": "tenant-rls-across-history",
+      "req": "SECURITY_RLS",
+      "name": "Tenant-swapping RLS across current & history for non-owner NOBYPASSRLS roles, prepared plans across role changes, no direct H access, and post-DROP COLUMN RLS",
+      "ok": true,
+      "detail": "passed"
+    },
+    {
+      "id": "recursive-scalar-sublink",
+      "req": "QUERY_SUBLINK",
+      "name": "Uncorrelated scalar SubLink bounds over layered views reflect live source updates and zero-row NULL results",
+      "ok": true,
+      "detail": "passed"
+    },
+    {
+      "id": "durable-view-roundtrip",
+      "req": "VIEWS",
+      "name": "Views over all 4 FOR SYSTEM_TIME clauses survive reconnect, deparse via pg_get_viewdef() into executable SQL, track post-DML changes, and reject DML through view",
+      "ok": true,
+      "detail": "passed"
+    },
+    {
+      "id": "alter-add-column-semantics",
+      "req": "EVOLVE_ADD",
+      "name": "ADD COLUMN propagates stripped to H; pre-existing history reads NULL while current gets native NOT NULL DEFAULT / GENERATED / IDENTITY, and later updates archive populated values",
+      "ok": true,
+      "detail": "passed"
+    },
+    {
+      "id": "alter-drop-column-alignment",
+      "req": "EVOLVE_DROP",
+      "name": "Dropping nonadjacent ordinary columns (including before period columns) preserves SELECT *, named projections, predicates, aliases, self-join, whole-row, and post-drop DML",
+      "ok": true,
+      "detail": "passed"
+    },
+    {
+      "id": "alter-type-using-and-rollback",
+      "req": "EVOLVE_TYPE",
+      "name": "Non-binary ALTER COLUMN TYPE USING another live column after dropped-column gap, history-only conversion failure atomic rollback, and same-tx post-ALTER UPDATE archiving",
+      "ok": true,
+      "detail": "passed"
+    },
+    {
+      "id": "lifecycle-propagation-and-guards",
+      "req": "EVOLVE_GUARDS",
+      "name": "RENAME COLUMN, RENAME TABLE, SET SCHEMA, OWNER TO propagation with post-op DML, plus full ALTER guard matrix",
+      "ok": true,
+      "detail": "passed"
+    },
+    {
+      "id": "index-usability-and-psql-describe",
+      "req": "INDEX_AND_PSQL",
+      "name": "Companion index content correctness, EXPLAIN index eligibility with seqscan discouraged, and psql \\d generation labels",
+      "ok": true,
+      "detail": "passed (index parity, EXPLAIN index eligibility, and psql -X \\d generation labels verified)"
+    }
+  ]
+}
