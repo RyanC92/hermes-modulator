@@ -1,0 +1,101 @@
+name: hermes-modulator
+version: 0.3.0
+manifest_version: 2
+api_version: 1
+description: "Hermes port of pi-modulator enforcement: blocks shell-patching and broad traversal, requires a pre-edit test matrix on medium/hard specs, cross-checks certifications against observed test runs, and nudges on edit-anchor/truncated-write/green-regression/hygiene/stuck-repair signals. Review verdict gates + env fact sheet + run metrics included."
+author: Hermes Agent
+license: GPL-3.0-only
+provides_tools:
+  - modulator_guard_matrix
+  - modulator_guard_certify
+  - modulator_guard_bypass
+  - modulator_guard_complete_build
+  - modulator_guard_complete_review
+  - modulator_guard_env_sheet
+  - modulator_guard_metrics
+provides_hooks:
+  - pre_tool_call
+  - post_tool_call
+  - transform_tool_result
+  - pre_llm_call
+config_schema:
+  enabled:
+    type: bool
+    default: true
+    description: "Master switch for all modulator-guard gates."
+  shadow_mode:
+    type: bool
+    default: false
+    description: "Shadow mode: gates record would-have-fired instead of blocking/nudging (upstream MODULATOR_SHADOW)."
+  dose_caps:
+    type: bool
+    default: true
+    description: "Enforce per-rule max_doses caps (upstream profile composition)."
+  max_nudges_per_turn:
+    type: int
+    default: 2
+    description: "Max nudges appended per turn (upstream composition.max_nudges_per_turn)."
+  shared_completion_refusals:
+    type: int
+    default: 1
+    description: "Max completion refusals per session before accepting (upstream composition.shared_completion_refusals)."
+  shell_patch_block:
+    type: bool
+    default: true
+    description: "Block terminal/execute_code writes to source/text files (use patch/write_file)."
+  matrix_block:
+    type: bool
+    default: true
+    description: "Require a requirements-to-test matrix before the first production edit on a medium/hard spec in this session."
+  nudge_truncated:
+    type: bool
+    default: true
+    description: "Nudge after write_file/patch when the result looks truncated."
+  nudge_anchor:
+    type: bool
+    default: true
+    description: "Nudge after repeated patch failures on the same file."
+  nudge_missing_path:
+    type: bool
+    default: true
+    description: "Nudge after read_file/patch on a nonexistent path."
+  nudge_green_regression:
+    type: bool
+    default: true
+    description: "Nudge with diff-since-green when test runs regress after a passing run."
+  nudge_hygiene:
+    type: bool
+    default: true
+    description: "Nudge after git commit when hygiene issues are detected."
+  certify_verified:
+    type: bool
+    default: true
+    description: "Cross-check certify claims (verified + last_run_passed) against test runs observed in this session; reject unbacked certifications."
+  certify_allow_unobserved:
+    type: bool
+    default: false
+    description: "Allow certify claims without an observed passing run (legacy trust-the-model mode)."
+  hygiene_gate:
+    type: bool
+    default: true
+    description: "complete_build refuses while hygiene issues exist."
+  green_gate:
+    type: bool
+    default: true
+    description: "complete_build refuses while regressed from the green checkpoint."
+  junior_done_gate:
+    type: bool
+    default: true
+    description: "complete_build refuses spec sessions without matrix/certification or test updates."
+  cold_diff_gate:
+    type: bool
+    default: true
+    description: "complete_build refuses 40+ line diffs never inspected via git diff."
+  verification_gate:
+    type: bool
+    default: true
+    description: "complete_build refuses claimed tests never observed passing."
+  bypass_env:
+    type: str
+    default: ""
+    description: "Env var name that, when set, disables all gates (default: MODULATOR_GUARD_OFF)."

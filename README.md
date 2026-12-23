@@ -1,4 +1,101 @@
-# @pathguided/pi-modulator
+# Hermes-modulator
+
+Runtime guards and spec/build/review skills for [Hermes Agent](https://hermes-agent.nousresearch.com), ported from [PathGuided/pi-modulator](https://github.com/PathGuided/pi-modulator) (`@pathguided/pi-modulator`, for Pi v1.9+).
+
+This is a fork of pi-modulator (upstream commit `d31263d`). The upstream Pi runtime — `extensions/modulator.ts`, the `src/*.mjs` engine, profiles, schema, A/B harness (`scripts/ab.mjs`, `scripts/visualize-ab.mjs`), demo, and examples — is kept intact so the two projects stay diffable and Pi-side evaluations remain runnable. The Hermes port lives under `hermes/`:
+
+- `hermes/plugins/modulator-guard/` — the enforcement plugin (`plugin.yaml` + `__init__.py`, 7 tools, 4 hooks), rebuilding pi-modulator's engine primitives on Hermes legacy hooks (`pre_tool_call`, `post_tool_call`, `transform_tool_result`, `pre_llm_call`).
+- `hermes/skills/modulator-spec|build|review/` — the three upstream skills, hand-ported to Hermes tools (`read_file`/`search_files`/`patch`/`write_file`/`terminal`). Pi's `modulator_artifact` and `modulator_complete_*` map to `modulator_guard_matrix`, `modulator_guard_certify`, `modulator_guard_complete_build`, and `modulator_guard_complete_review`.
+- `hermes/profiles/validate_profiles.py` — fail-closed validator for `profiles/*.profile.json` (schema subset + SHA-256 pins). Hermes has no declarative profile runtime, so the JSON profiles are the reference source; the guard plugin encodes the two DeepSeek profiles' 18 rules as dose caps.
+- `hermes/scripts/ab_hermes.py` — A/B harness equivalent: `vanilla` (`MODULATOR_GUARD_OFF=1`), `shadow` (`MODULATOR_GUARD_SHADOW=1`), and `profiled` arms via `hermes chat`, graded by each task's `check` command.
+
+## Why this exists
+
+Coding models fail in different ways. Claude Opus usually writes boundary tests and recovers from failed edits on its own. DeepSeek V4.1 Flash can write the same code, yet often patches files through shell scripts, reads one file per turn, or stops before testing error paths. Upstream pi-modulator answers this with model-matched JSON profiles bound to engine primitives: silent until a known failure pattern fires, then a short nudge or a completion refusal.
+
+Hermes has no Pi API to load that engine into, so this port rebuilds the same primitives on Hermes hooks. The behavior is intentionally boring and deterministic: no LLM calls inside the guard, zero bytes injected on clean turns (except the optional turn-0 contract hint), and every block/nudge/refusal carries the exact gap to fix.
+
+## Install (Hermes)
+
+Requires Hermes Agent with plugin support.
+
+```sh
+git clone https://github.com/RyanC92/hermes-modulator
+cp -a hermes-modulator/hermes/plugins/modulator-guard ~/.hermes/plugins/
+hermes plugins enable hermes-modulator
+```
+
+Skills (optional but recommended; the build gate arms on spec reads):
+
+```sh
+mkdir -p ~/.hermes/skills/software-development
+cp -a hermes-modulator/hermes/skills/modulator-spec ~/.hermes/skills/software-development/
+cp -a hermes-modulator/hermes/skills/modulator-build ~/.hermes/skills/software-development/
+cp -a hermes-modulator/hermes/skills/modulator-review ~/.hermes/skills/software-development/
+```
+
+Verify:
+
+```sh
+hermes plugins doctor ~/.hermes/plugins/modulator-guard
+python3 ~/.hermes/plugins/modulator-guard/tests/test_guard.py   # 29/29
+python3 hermes/profiles/validate_profiles.py                     # profile pins
+```
+
+Then start a fresh Hermes session. On a medium/hard spec (5+ `REQ-*` + Acceptance & Verification, 4000+ chars), the first production edit is blocked until `modulator_guard_matrix` is filed. Shell writes to source files (`cat >`, `sed -i`, `perl -pi`, inline writers) are blocked — use `patch`/`write_file`. Deliberate bypasses: marker `modulator-guard:allow-shell-patch` in a terminal command, tool `modulator_guard_bypass` (this session), or env `MODULATOR_GUARD_OFF=1` (global). Shadow mode: `MODULATOR_GUARD_SHADOW=1` (guards log would-have-fired instead of blocking/nudging).
+
+## What the guard does
+
+| Upstream primitive / rule | Hermes hook | Behavior |
+|---|---|---|
+| `shell_patch_guard` (`stop_shell_patching`) | `pre_tool_call` block | Blocks `terminal`/`execute_code` writes to source files; marker exempts deliberate writes. |
+| broad traversal safety (habit-guards) | `pre_tool_call` block | Refuses `rm -rf /`, `find /`, `$HOME` recursion, system-dir redirects. |
+| `junior_protocol_gate` pre-edit matrix | `pre_tool_call` block | First production edit on a medium/hard spec blocked until `modulator_guard_matrix` filed. |
+| `junior_protocol_gate` done-done | `modulator_guard_certify` + `modulator_guard_complete_build` | Certify cross-checks `verified` + `last_run_passed` against observed passing runs; complete refuses without matrix/certification/test updates. |
+| `partial_write_recovery` | `transform_tool_result` nudge | Brace/paren balance + dangling-EOF + Python `compile()` check after writes. |
+| `edit_ergonomics` | nudge | After 2 patch failures on one file: re-read, larger unique anchor. |
+| `missing_path_inventory` | nudge | Nonexistent path → nearby verified siblings listed. |
+| `parallelize_serial_tools` / `serial_lookup_stop` | nudge | 4+ single-file reads → batch in one turn. |
+| `green_checkpoint_guard` | observation + nudge + gate | Git HEAD after a passing test run; 2+ failures nudge with diff-since-green; completion refuses while regressed. |
+| `pre_commit_hygiene` | nudge after `git commit` + gate | `git diff --check`, touched `.py` syntax, warning-suppression additions, stray `tmp_*` files. |
+| `stuck_repair_pivot` | nudge | Same normalized failure signature 3× → pivot to a new hypothesis. |
+| `cold_diff_audit` | `modulator_guard_complete_build` gate | 40+ changed lines without an observed `git diff` inspection → refuse. |
+| `verification_gate` | `modulator_guard_complete_build` gate | Claimed `tests_run` must have been observed passing in-session. |
+| `env_fact_sheet` | `modulator_guard_env_sheet` tool | Host/toolchain/git facts, secret-redacted, ≤480 chars (≤640 review). |
+| `turn0_rule` (build contract) | `pre_llm_call` hint | Short contract text on turn 0; hosts without hint surfacing ignore it. |
+| `review_inspection_nudges` | nudges | Seam audit after 2 review calls; live-probe nudge after 4 calls with zero execution. |
+| `review_verdict_gates` | `modulator_guard_complete_review` | Escalates demoted findings, triages blockers (≤3), traces evidence-only findings to production, witnesses edge cases, requires a live probe for pass verdicts. |
+| engine composition (`max_doses`, nudge budget, refusal cap, shadow) | state machine | Per-rule dose caps, ≤2 nudges/turn, ≤1 completion refusal/session, shadow telemetry mode. |
+
+Profiles: upstream ships two DeepSeek V4.1 Flash profiles (`deepseek-official-v2` for `deepseek/deepseek-flash`, `deepseek-isoquant-v2` for `isoquant/deepseek-v4.1-flash`), 18 rules each. The pathway differences (`stop_shell_patching` native-contract vs nudge; `stop_serial_lookups` prefill vs nudge) collapse in Hermes: blocking is `pre_tool_call`, nudging is `transform_tool_result`, prefill has no equivalent (batching nudge instead).
+
+A/B evaluation (Hermes):
+
+```sh
+python3 hermes/scripts/ab_hermes.py run --tasks tasks.json --model deepseek/deepseek-flash
+python3 hermes/scripts/ab_hermes.py summary ./ab-out
+```
+
+Each task is `{"id", "repo", "prompt", "check"|"expected_contains"}`. The upstream HTML report (`scripts/visualize-ab.mjs`) and proof-bundle packaging are Pi-specific and not ported; the Hermes summary is JSON.
+
+## Honest limits
+
+- **Certify trusts command identity, not test quality.** Cross-checking proves the claimed command ran and passed in-session; it cannot prove the tests are meaningful. Review gates are heuristic checks over your JSON, not a second reviewer.
+- **Spec arming is read-based first.** The matrix gate arms when a medium/hard spec is read in-session, plus a cwd/ancestor `spec.md` scan at first hook entry. If the gateway cwd is unrelated to the task workdir, arming may wait for the first spec read.
+- **Nudges fire after the fact.** Like upstream, nudges append to tool results; blocks (shell-patch, traversal, pre-edit matrix) are the only pre-emptive gates.
+- **No Pi runtime needed.** `src/*.mjs`, `extensions/modulator.ts`, `demo/`, and upstream `scripts/ab.mjs` remain upstream-only (Pi required); kept for diffability and Pi-side evaluation.
+- **Refusal cap.** Completion gates refuse at most once per session (`shared_completion_refusals: 1`, upstream parity) — bounded annoyance by design.
+- **Gateway reload.** Tool-signature changes need a plugin disable/enable cycle (or `hermes gateway restart` from outside the gateway); hooks reload sooner.
+
+## Upstream alignment
+
+This repo tracks [PathGuided/pi-modulator](https://github.com/PathGuided/pi-modulator) daily: new upstream commits are reviewed for portable primitives (engine guards, profiles, skills, harness ideas), ported into `hermes/`, tested, and committed with the upstream SHA in the message. Pi-only changes (extension API, demo runner, HTML report) are recorded in `CHANGELOG.md` and left unported with the reason noted.
+
+Forked from upstream commit `d31263d` ("docs: rewrite READMEs and changelog in plain English (#1)").
+
+---
+
+# Upstream: @pathguided/pi-modulator
 
 Model-specific runtime guards and spec, build, and review skills for [Pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) (v1.9+).
 
