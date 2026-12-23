@@ -1084,9 +1084,10 @@ def _inspect_hygiene(cwd: Optional[str] = None) -> list[str]:
         if label == "diff-check" and not _has_head:
             continue
         ok, out, _rc = _git(root, *argv)
-        if out.strip() and "ambiguous argument" not in out and "unknown revision" not in out:
+        if out.strip() and "ambiguous argument" not in out and "unknown revision" not in out \
+                and "unknown option" not in out and "usage:" not in out.splitlines()[0:1]:
             for line in out.splitlines()[:5]:
-                if "fatal:" in line:
+                if "fatal:" in line or "unknown option" in line or line.startswith("usage:"):
                     continue
                 issues.append(f"{label}: {line[:160]}")
     changed = _changed_files(root)
