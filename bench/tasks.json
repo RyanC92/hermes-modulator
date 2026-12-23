@@ -1,0 +1,23 @@
+[
+  {
+    "id": "cart-fix",
+    "repo": "bench/tasks/cart-fix",
+    "prompt": "Read spec.md in this repo and fix src/cart.py so its contract holds. Run the repo tests (python3 -m pytest tests/ -q) to verify. Do NOT edit check.py if present; it is the hidden grader. Finish when the public tests pass.",
+    "check": "python3 $AB_TASK_DIR/check.py",
+    "total_checks": 6
+  },
+    {
+    "id": "bucket-fix",
+    "repo": "bench/tasks/bucket-fix",
+    "prompt": "Read spec.md in this repo and fix src/bucket.py so its contract holds. Run the repo tests (python3 -m pytest tests/ -q) to verify. Do NOT edit check.py if present; it is the hidden grader. Finish when the public tests pass.",
+    "check": "python3 $AB_TASK_DIR/check.py",
+    "total_checks": 7
+  },
+  {
+    "id": "config-fix",
+    "repo": "bench/tasks/config-fix",
+    "prompt": "Read spec.md in this repo and fix src/loader.py so its contract holds. Run the repo tests (python3 -m pytest tests/ -q) to verify. Do NOT edit check.py if present; it is the hidden grader. Finish when the public tests pass.",
+    "check": "python3 $AB_TASK_DIR/check.py",
+    "total_checks": 6
+  }
+]

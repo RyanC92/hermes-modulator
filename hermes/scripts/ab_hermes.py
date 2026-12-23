@@ -8,7 +8,12 @@ Arms mirror upstream semantics via environment/config:
 
 Each arm runs `hermes chat -Q -q <prompt>` in a fresh copy of the task
 repo with the given model, then grades via the task's `check` command
-(exit 0 = pass) or `expected_contains` substring match.
+(exit 0 = pass) or `expected_contains` substring match. When a task
+provides `total_checks`, the integer printed to `$AB_SCORE_FILE` is the
+score (partial credit); otherwise score = 1.0 iff passed.
+
+Bundled benchmark tasks (3 repos, 6 checks each) live in `bench/`:
+`bench/tasks.json` + per-task `check.py` graders. Run:
 
 Usage:
     python3 hermes/scripts/ab_hermes.py run --tasks tasks.json --model deepseek/deepseek-flash
@@ -65,20 +70,30 @@ def _git_baseline(work: Path) -> None:
 
 
 def run_arm(task: dict, arm: str, model: str, out_root: Path,
-            timeout_s: int = 900) -> dict:
+            timeout_s: int = 900, repo: str = "") -> dict:
+    repo_path = Path(repo).expanduser()
+    if not repo_path.is_absolute():
+        repo_path = (Path.cwd() / repo_path).resolve()
     work = out_root / arm / task["id"]
     work.parent.mkdir(parents=True, exist_ok=True)
     if work.exists():
         shutil.rmtree(work)
-    shutil.copytree(task["repo"], work, symlinks=True,
+    shutil.copytree(repo_path, work, symlinks=True,
                     ignore=shutil.ignore_patterns("node_modules"))
     _git_baseline(work)
     env = _arm_env(arm)
     started = time.time()
     result_path = work / ".ab-result.txt"
+    # Skills are part of the treatment: profiled arm must load modulator
+    # skills, vanilla must not (review fix: skills are part of the profile).
     cmd = ["hermes", "chat", "-Q", "-q", task["prompt"]]
+    if arm == "profiled":
+        cmd[2:2] = ["-s", "modulator-build,modulator-spec,modulator-review"]
     if model:
         cmd[2:2] = ["-m", model]
+    # HERMES_HOME pins the config/plugins/skills root the bench subprocess
+    # sees. Env passes through _arm_env; use the bench host's home.
+    env["HERMES_HOME"] = str(Path.home() / ".hermes")
     try:
         proc = subprocess.run(cmd, cwd=work, env=env, capture_output=True,
                               text=True, timeout=timeout_s)
@@ -90,38 +105,63 @@ def run_arm(task: dict, arm: str, model: str, out_root: Path,
         result_path.write_text(output)
         exit_code = -1
     # Verify the guard actually loaded for profiled/shadow arms (review
-    # fix: arms must not silently be identical). Best-effort: ask the
-    # gateway for plugin state; absence is recorded, not fatal.
+    # fix: arms must not silently be identical). Scan stdout+stderr in the
+    # ARM WORKDIR (review round-2: stdout-only/outside-workdir probes lie);
+    # profiled/shadow arms that report not-loaded are recorded as invalid.
     plugin_loaded: bool | None = None
     if arm != "vanilla":
         try:
             probe = subprocess.run(
                 ["hermes", "plugins", "list"],
-                capture_output=True, text=True, timeout=60, env=env)
-            plugin_loaded = "hermes-modulator" in (probe.stdout or "") \
-                or "modulator-guard" in (probe.stdout or "")
+                cwd=work, capture_output=True, text=True, timeout=60, env=env)
+            blob = (probe.stdout or "") + (probe.stderr or "")
+            plugin_loaded = "hermes-modulator" in blob or "modulator-guard" in blob
         except Exception:  # noqa: BLE001
             plugin_loaded = None
     duration = round(time.time() - started, 1)
     passed = None
+    score = None
+    score_file = work / ".ab-score.txt"
     if task.get("check"):
         check_env = dict(env)
         check_env.update({
             "AB_TASK_DIR": str(work),
             "AB_RUN_DIR": str(work),
             "AB_RESULT_FILE": str(result_path),
+            "AB_SCORE_FILE": str(score_file),
         })
         # check is a trusted task-author command (tasks.json is authored by
         # the evaluator, same trust level as upstream ab.mjs `check`).
         chk = subprocess.run(task["check"], shell=True, cwd=work, env=check_env,  # noqa: S602
                              capture_output=True, text=True, timeout=300)
         passed = chk.returncode == 0
+        if task.get("total_checks") and score_file.is_file():
+            try:
+                score = int(score_file.read_text().strip().splitlines()[0])
+            except Exception:  # noqa: BLE001
+                score = None
+        if score is None:
+            score = int(task.get("total_checks") or 1) if passed else 0
+        (work / ".ab-check.log").write_text(
+            (chk.stdout or "") + "\n[stderr]\n" + (chk.stderr or ""))
     elif task.get("expected_contains"):
         passed = task["expected_contains"] in output
+        score = 1 if passed else 0
+    # diff stat vs git baseline (effort signal: lines changed)
+    diff_stat = ""
+    try:
+        ds = subprocess.run(["git", "diff", "--shortstat", "HEAD"], cwd=work,
+                            capture_output=True, text=True, timeout=30)
+        diff_stat = (ds.stdout or "").strip()
+    except Exception:  # noqa: BLE001
+        diff_stat = "(unavailable)"
     return {
         "task": task["id"], "arm": arm, "model": model,
         "duration_s": duration, "exit_code": exit_code,
-        "passed": passed, "result_file": str(result_path),
+        "passed": passed, "score": score,
+        "total_checks": task.get("total_checks"),
+        "diff_stat": diff_stat,
+        "result_file": str(result_path),
         "plugin_loaded": plugin_loaded,
     }
 
@@ -143,11 +183,19 @@ def summarize(out_root: Path) -> dict:
                 rows = []
         total = len(rows)
         passed = sum(1 for r in rows if r.get("passed") is True)
+        score_sum = sum(int(r.get("score") or 0) for r in rows)
+        score_max = sum(int(r.get("total_checks") or 1) for r in rows)
+        invalid = [r["task"] for r in rows
+                   if r.get("arm") in ("profiled", "shadow")
+                   and r.get("plugin_loaded") is False]
         data[arm] = {"total": total, "passed": passed,
                      "pass_rate": round(passed / total, 3) if total else None,
+                     "score": score_sum, "score_max": score_max,
+                     "score_pct": round(100.0 * score_sum / score_max, 1) if score_max else None,
                      "avg_duration_s": round(
                          sum(r.get("duration_s", 0) for r in rows) / total, 1
-                     ) if total else None}
+                     ) if total else None,
+                     "plugin_not_loaded_tasks": invalid}
     return data
 
 
@@ -159,6 +207,10 @@ def main() -> int:
     run_p.add_argument("--model", default="")
     run_p.add_argument("--out", default="ab-out")
     run_p.add_argument("--arms", default=",".join(ARMS))
+    run_p.add_argument("--base", default="",
+                       help="Base dir for relative task repo paths "
+                            "(default: tasks file dir). Fixes cwd-dependent "
+                            "resolution when run from outside the repo.")
     sum_p = sub.add_parser("summary")
     sum_p.add_argument("out_dir")
     args = ap.parse_args()
@@ -167,16 +219,24 @@ def main() -> int:
         print(json.dumps(summarize(Path(args.out_dir)), indent=2))
         return 0
 
-    tasks = json.loads(Path(args.tasks).read_text())
+    tasks_file = Path(args.tasks).resolve()
+    tasks = json.loads(tasks_file.read_text())
+    base_dir = Path(args.base).resolve() if args.base else tasks_file.parent
     out_root = Path(args.out).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
     arms = [a.strip() for a in args.arms.split(",") if a.strip() in ARMS]
     for arm in arms:
         results = []
         for task in tasks:
-            r = run_arm(task, arm, args.model, out_root)
+            repo_val = str(task.get("repo") or "")
+            repo_path = Path(repo_val)
+            if not repo_path.is_absolute():
+                repo_path = (base_dir / repo_path).resolve()
+            r = run_arm(task, arm, args.model, out_root, repo=str(repo_path))
             results.append(r)
             print(f"{arm} {task['id']}: passed={r['passed']} "
+                  f"score={r.get('score')}/{r.get('total_checks')} "
+                  f"plugin_loaded={r.get('plugin_loaded')} "
                   f"({r['duration_s']}s)", flush=True)
         (out_root / arm).mkdir(parents=True, exist_ok=True)
         (out_root / arm / "results.json").write_text(json.dumps(results, indent=2))

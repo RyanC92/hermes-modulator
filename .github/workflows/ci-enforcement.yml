@@ -1,0 +1,41 @@
+name: CI Enforcement (free tier)
+
+# Private repos on GitHub's free plan have no branch protection/rulesets
+# (403: Pro or public required). This audit is the enforcement backstop:
+# red CI Gate -> label `ci-red` + comment + auto-close (reopen after fix);
+# weekly [ci-health] issue flags red PRs and direct default-branch pushes.
+# Uses only GITHUB_TOKEN — no extra secrets, no cost.
+
+on:
+  schedule:
+    - cron: '17 13 * * 1' # Mondays 13:17 UTC
+  workflow_dispatch:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: ci-enforcement-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    name: CI enforcement audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Audit PR gates
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: node .github/scripts/ci-audit.mjs
