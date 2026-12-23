@@ -183,13 +183,20 @@ def _cfg(key: str, default: Any) -> Any:
     return default if v is None else v
 
 
+def _env_truthy(name: str) -> bool:
+    v = os.environ.get(name)
+    if v is None:
+        return False
+    return v.strip().lower() not in ("", "0", "false", "no", "off")
+
+
 def _disabled(sid: Optional[str] = None) -> bool:
     """Host-level kill switch only (config / env). Per-session bypass is
     checked separately so safety gates can exempt it."""
     if not _cfg("enabled", True):
         return True
     env_name = str(_cfg("bypass_env", "") or "MODULATOR_GUARD_OFF")
-    return bool(os.environ.get(env_name))
+    return _env_truthy(env_name)
 
 
 def _session_bypassed(st: Optional[dict[str, Any]]) -> bool:
@@ -231,7 +238,7 @@ _RULE_DOSES: dict[str, int] = {
 def _shadow(sid: Optional[str] = None, st: Optional[dict[str, Any]] = None) -> bool:
     if _cfg("shadow_mode", False):
         return True
-    if os.environ.get("MODULATOR_GUARD_SHADOW"):
+    if _env_truthy("MODULATOR_GUARD_SHADOW"):
         return True
     if st is None and sid:
         with _lock:
@@ -379,9 +386,25 @@ def _recursive_targets(cmd: str, args: list[str]) -> list[str]:
 
 
 def _resolve_target(t: str, cwd: Path, home: Path) -> Optional[Path]:
-    if not t or "$" in t:
+    """Expand ~, $HOME/${HOME}, $PWD, $HOME-ish vars, then resolve.
+    Unresolvable $-bearing targets (unknown vars) return None (fail open
+    for exotic vars; $HOME/$PWD are always resolvable)."""
+    if not t:
         return None
-    t2 = t
+    t2 = t.strip().strip("'\"")
+    # trailing glob on a directory target: strip /* suffix for resolution
+    # (/*, /home/* -> /, /home) so root/home globs resolve broadly.
+    if t2.endswith("/*"):
+        t2 = t2[:-2] or "/"
+    # expand known vars
+    t2 = t2.replace("${HOME}", str(home)).replace("$HOME", str(home))
+    t2 = t2.replace("${PWD}", str(cwd)).replace("$PWD", str(cwd))
+    if "$" in t2:
+        # unknown variable: expand what we can via os.path, else give up
+        expanded = os.path.expandvars(t2)
+        if "$" in expanded:
+            return None
+        t2 = expanded
     if t2 == "~":
         t2 = str(home)
     elif t2.startswith("~/"):
@@ -393,6 +416,51 @@ def _resolve_target(t: str, cwd: Path, home: Path) -> Optional[Path]:
         return p.resolve()
     except Exception:  # noqa: BLE001
         return p
+
+
+_WRAPPER_CMDS = {"sudo", "env", "timeout", "nice", "nohup", "xargs", "stdbuf"}
+
+
+def _unwrap_command(toks: list[str]) -> tuple[str, list[str]]:
+    """Strip leading env assignments + wrappers (sudo/env/timeout/nice/
+    nohup/xargs, with their args) to find the real command. Returns
+    (cmd, args) or ('', []). Review fix: `sudo rm -rf /`,
+    `FOO=1 timeout 5 rm -rf /` must not evade the traversal gate."""
+    idx = 0
+    n = len(toks)
+    while idx < n:
+        tok = toks[idx]
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=\S*", tok):
+            idx += 1
+            continue
+        name = Path(tok).name
+        if name in _WRAPPER_CMDS:
+            idx += 1
+            # skip wrapper flags/args
+            if name == "env":
+                while idx < n and (toks[idx].startswith("-")
+                                   or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=\S*", toks[idx])):
+                    idx += 1
+            elif name == "timeout":
+                # timeout [flags] DURATION cmd...
+                while idx < n and toks[idx].startswith("-"):
+                    idx += 1
+                if idx < n:
+                    idx += 1  # the duration token
+            elif name == "sudo":
+                while idx < n and toks[idx].startswith("-"):
+                    idx += 1
+                    # -u user / -g group take a value
+                    if idx >= 2 and toks[idx - 1] in ("-u", "-g", "-h", "-p") and idx < n:
+                        idx += 1
+            elif name == "xargs":
+                while idx < n and toks[idx].startswith("-"):
+                    idx += 1
+            continue
+        break
+    if idx >= n:
+        return "", []
+    return Path(toks[idx]).name, toks[idx + 1:]
 
 
 def _is_broad_target(abs_t: Path, cwd: Path, home: Path) -> bool:
@@ -452,23 +520,15 @@ def _broad_traversal_reason(blob: str, repo_root: Optional[str] = None) -> Optio
     for toks in _shell_segments(blob):
         if not toks:
             continue
-        cmd = Path(toks[0]).name
+        cmd, args = _unwrap_command(toks)
         if cmd not in _RECURSIVE_CMDS:
             continue
-        # env assignments prefix (FOO=bar cmd ...) — shlex keeps them as
-        # tokens; skip leading NAME=value tokens.
-        idx = 0
-        while idx < len(toks) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=\S*", toks[idx]):
-            idx += 1
-        if idx >= len(toks):
-            continue
-        cmd = Path(toks[idx]).name
-        if cmd not in _RECURSIVE_CMDS:
-            continue
-        args = toks[idx + 1:]
         for t in _recursive_targets(cmd, args):
             abs_t = _resolve_target(t, cwd, home)
             if abs_t is None:
+                # unresolved $VAR target: fail closed for destructive cmds
+                if cmd in ("rm", "chmod", "chown") and "$" in t:
+                    return f"broad recursive traversal of {t!r} (unresolved variable target)"
                 continue
             if _is_broad_target(abs_t, cwd, home):
                 return f"broad recursive traversal of {t!r} (resolves to {abs_t})"
@@ -500,6 +560,19 @@ def _looks_like_test_run(blob: str) -> Optional[str]:
     return m.group(0).strip() if m else None
 
 
+# Shell operators that mask a failing test's exit code (`pytest || true`,
+# `pytest; echo done`, `pytest | tee log`): a run containing them can never
+# be recorded as passing for certify/verification purposes.
+_MASKING_OP_RE = re.compile(r"(?:\|\||[;|](?!\|))\s*\S")
+
+
+def _command_masks_failure(blob: str) -> bool:
+    """True if blob chains the test command to a follow-up that can hide
+    its failure (`|| true`, `; ...`, `| ...`, `&& ...` variants). `&&` is
+    safe (failure short-circuits the chain); `||`, `;`, `|` are not."""
+    return bool(_MASKING_OP_RE.search(blob or ""))
+
+
 def _norm_command(cmd: str) -> str:
     """Normalize a command for exact matching: collapse whitespace, strip
     leading env assignments and `cd ... &&` prefixes, drop trailing args
@@ -526,40 +599,46 @@ def _command_matches(claimed: str, observed: str) -> bool:
 
 
 def _result_passed(kwargs: dict[str, Any]) -> bool:
-    """FAIL-CLOSED pass detection (review fix): pass only on an explicit
-    success signal — status ok/success, dict exit_code/returncode == 0,
-    JSON exit_code == 0 in result text, or dict error absent AND a
-    success-shaped field present. Unknown shape = NOT passed."""
+    """FAIL-CLOSED pass detection: error/failure evidence wins over any
+    success signal. Order: (1) explicit error/exception in dict or failing
+    text markers -> False; (2) any present exit_code/returncode decides
+    (nonzero -> False even if status ok); (3) status ok/success only when
+    no contradicting payload evidence exists."""
+    result = kwargs.get("result")
+    # (1) hard error evidence anywhere wins
+    if isinstance(result, dict):
+        if result.get("error") or result.get("exception") or result.get("traceback"):
+            return False
+    if isinstance(result, str):
+        low0 = result.lower()
+        if "traceback" in low0 or "assertionerror" in low0 or "command failed" in low0:
+            return False
+    # (2) present exit code decides, over status
+    code: Any = None
+    if isinstance(result, dict):
+        for key in ("exit_code", "returncode", "exitCode", "code"):
+            v = result.get(key)
+            if isinstance(v, int) and not isinstance(v, bool):
+                code = v
+                break
+            if isinstance(v, str) and v.strip().lstrip("-").isdigit():
+                code = int(v.strip())
+                break
+    elif isinstance(result, str):
+        m = re.search(r'"(?:exit_code|returncode)"\s*:\s*(-?\d+)', result)
+        if m:
+            code = int(m.group(1))
+    if code is not None:
+        return code == 0
+    # (3) status success only with no contradicting payload
     status = str(kwargs.get("status") or "").strip().lower()
     if status in ("ok", "success", "succeeded", "pass", "passed"):
         return True
     if status:
         return False
-    result = kwargs.get("result")
     if isinstance(result, dict):
-        for key in ("exit_code", "returncode", "exitCode", "code"):
-            v = result.get(key)
-            if isinstance(v, int):
-                return v == 0
-            if isinstance(v, str) and v.strip().isdigit():
-                return int(v.strip()) == 0
-        if result.get("error"):
-            return False
         if result.get("ok") is True or result.get("success") is True:
             return True
-        # dict without exit code and without explicit ok: unknown -> fail closed.
-        # (Callers that wrap terminal output in {output, exit_code} are covered
-        # above; {output: "..."} alone is not a pass signal.)
-        return False
-    if isinstance(result, str):
-        low = result.lower()
-        m = re.search(r'"(?:exit_code|returncode)"\s*:\s*(-?\d+)', result)
-        if m:
-            return int(m.group(1)) == 0
-        if "traceback" in low or "assertionerror" in low or "command failed" in low \
-                or '"error"' in low[:2000]:
-            return False
-        # plain string with no exit code: NOT a pass signal (fail closed).
         return False
     return False
 
@@ -731,6 +810,9 @@ def _certify_cross_check(st: dict[str, Any], verified: list) -> list[str]:
         if not cmd:
             unverified.append(rid)
             continue
+        if _command_masks_failure(cmd):
+            unverified.append(rid)
+            continue
         matched = False
         for run in runs:
             if not run.get("passed"):
@@ -761,21 +843,15 @@ _SOURCE_EXTS = {
     ".html", ".css", ".sql", ".lua", ".pl", ".pm", ".r", ".jl", ".vue", ".svelte",
 }
 
-_RE_DIRECT = re.compile(
-    r"(?:^|[\s;&|])(?:cat|echo|printf|tee|cp|mv|install|dd|python3?|node|perl|ruby)\b"
-    r"(?:(?!\n).)*?(?:>>?|\btee\b|\bcp\b|\bmv\b)",
-    re.S,
-)
 _RE_SED = re.compile(r"\bsed\s+-[a-zA-Z]*i\b")
 _RE_SED_TOKEN = re.compile(r"[^\s;|&]*\." + _SOURCE_EXT + r"\b")
-_RE_REDIR = re.compile(r"(?<![\w.])(>>?)\s*([^\s;|&]+)")
-_RE_HEREDOC = re.compile(r"<<-?\s*['\"]?(\w+)['\"]?")
+_RE_REDIR = re.compile(r"(?<![\w.])([0-9]*>>?)\s*([^\s;|&]+)")
 _RE_PERL = re.compile(r"\bperl\s+-[a-zA-Z]*i\b")
 _RE_RUBY = re.compile(r"\bruby\s+-[a-zA-Z]*i\b")
 _RE_AWK = re.compile(r"\bawk\s+-i\s+inplace\b")
 _RE_TEE = re.compile(r"\btee\s+(?:-a\s+)?(?!/dev/null\b|/tmp/)[^\s;|&]+\." + _SOURCE_EXT + r"\b")
 _RE_CAT_HEREDOC = re.compile(
-    r"\bcat\s+(?:<<[^\\n]+>\s*(?!/dev/null\b|/tmp/)[^\s;|&]+\." + _SOURCE_EXT + r"\b"
+    r"\bcat\s+(?:<<[^\n]+>\s*(?!/dev/null\b|/tmp/)[^\s;|&]+\." + _SOURCE_EXT + r"\b"
     r"|>\s*(?!/dev/null\b|/tmp/)[^\s;|&]+\." + _SOURCE_EXT + r"\b\s+<<)")
 # inline python/node writers: writeFileSync/writeFile/write_text/write_bytes/
 # writelines/open(...,'w'|'a')/os.write/shutil.copyfile — require a source
@@ -805,16 +881,44 @@ def _is_source(path: str) -> bool:
     return ext in _SOURCE_EXTS
 
 
+# Docs/data extensions: treated as source ONLY for in-place editors and
+# explicit writers, never for bare redirects (pytest > test-results.txt,
+# coverage > coverage.json, git log > changes.md are legitimate outputs).
+_DOC_EXTS = frozenset({".txt", ".md", ".json", ".yml", ".yaml", ".toml"})
+
+
+def _strip_heredoc_bodies(command: str) -> str:
+    """Blank heredoc bodies so quoted text inside them (e.g. a python -c
+    string mentioning `cat > x.py`) cannot trip the cat-heredoc gate.
+    Keeps the opener line (`cat > file <<EOF`) intact."""
+    out: list[str] = []
+    lines = command.splitlines()
+    delim: Optional[str] = None
+    for line in lines:
+        if delim is None:
+            out.append(line)
+            m = re.search(r"<<-?\s*['\"]?(\w+)['\"]?", line)
+            if m and re.search(r"\bcat\b|>\s*\S+\s*<<|<<\s*['\"]?\w+", line):
+                delim = m.group(1)
+            continue
+        if line.strip() == delim:
+            delim = None
+            out.append(line)
+        # body lines dropped
+    return "\n".join(out)
+
+
 def _shell_patch_reason(command: str) -> Optional[str]:
     """Return a reason if command looks like it writes a source file via shell.
 
-    Exempt: /tmp, /dev/null, /var/tmp outputs; marker bypass. Redirects to
-    log/output files outside the source set are allowed (`.txt` is in the
-    set only when it's a redirect target inside the repo — upstream treats
-    md/txt as source, and so do we for git-tracked semantics; /tmp exempt).
+    Exempt: /tmp, /dev/null, /var/tmp outputs; marker bypass. Bare
+    redirects only trip on code extensions (not .txt/.md/.json outputs);
+    in-place editors and explicit writers still cover docs/data.
+    Heredoc bodies are stripped before the cat-heredoc check.
     """
     if any(m in command for m in _EXEMPT_MARKERS):
         return None
+    command = _strip_heredoc_bodies(command)
     m = _RE_CAT_HEREDOC.search(command)
     if m:
         return "heredoc cat redirect writes a source file"
@@ -822,13 +926,14 @@ def _shell_patch_reason(command: str) -> Optional[str]:
     m = _RE_TEE.search(command)
     if m:
         return f"tee writes {m.group(0).strip()[:80]}"
-    # generic redirects to source targets (outside /tmp)
+    # generic redirects: code extensions only (docs/data outputs allowed);
+    # fd-prefixed forms (`1>`, `2>>`) count too.
     for hit in _RE_REDIR.finditer(command):
         target = hit.group(2)
         if target.startswith(">") or target.startswith(_SAFE_OUTPUT_DIRS):
             continue
-        if _is_source(target):
-            return f"redirect writes {target} (append={hit.group(1) == '>>'})"
+        if _is_source(target) and Path(target).suffix.lower() not in _DOC_EXTS:
+            return f"redirect writes {target} (append={'>>' in hit.group(1)})"
     # in-place editors: require a source token (no unconditional fallback)
     for pat, label in ((_RE_SED, "sed -i"), (_RE_PERL, "perl -pi"),
                        (_RE_RUBY, "ruby -i"), (_RE_AWK, "awk -i inplace")):
@@ -857,10 +962,10 @@ def _shell_patch_reason(command: str) -> Optional[str]:
         for tok in re.findall(r"(?:Path|open)\s*\(\s*['\"]([^'\"]+)['\"]", command):
             if _is_source(tok):
                 return f"inline writer writes {tok}"
-        # fallthrough: python -c/-e with a write verb but no resolvable
-        # source path is still most likely a patch — block (documented).
-        if re.search(r"(?:python3?|node)\s+(?:-[ce]|-\s)", command):
-            return "inline python/node file writer"
+        # writer present but no source path token: allow (no-token writers
+        # like open('/tmp/x.log','w') or open('out.log','w') are outputs,
+        # not patches — review consensus over the old block-by-default).
+        return None
     m = _RE_TOUCH.search(command)
     if m and _is_source(m.group(1)):
         return f"touch creates {m.group(1)}"
@@ -883,7 +988,9 @@ def _command_blob(tool_name: str, args: Any) -> str:
 
 _RE_REQ = re.compile(r"(?m)^#{2,4}\s*REQ-\d+\b")
 _RE_ACCEPT = re.compile(r"(?im)^#{1,4}\s*Acceptance")
-_RE_VERIFY = re.compile(r"(?im)^#{1,4}\s*Verification commands")
+# "Acceptance & Verification" and "Verification commands" both count:
+# specs in the wild use either heading style.
+_RE_VERIFY = re.compile(r"(?im)^#{1,4}\s*.*Verification")
 
 
 def _looks_like_spec(text: str) -> bool:
@@ -903,16 +1010,22 @@ def _spec_stats(text: str) -> dict[str, Any]:
 
 
 def _is_medium_hard_spec(text: str) -> bool:
-    """Upstream threshold: >=4000 chars AND >=5 REQs (both paths)."""
+    """Medium/hard spec: >=4000 chars AND >=5 REQs AND spec shape
+    (Acceptance + Verification sections). A bare 4000-char doc with
+    ## REQ-n headings (CHANGELOG) must not arm the gate (consensus)."""
+    if not _looks_like_spec(text):
+        return False
     s = _spec_stats(text)
     return s["chars"] >= 4000 and s["reqs"] >= 5
 
 
 def _is_test_path(path: str) -> bool:
-    low = (path or "").lower()
+    low = (path or "").lower().replace("\\", "/")
     name = Path(path).name.lower()
-    return ("/test" in low or low.startswith("tests/") or "/__tests__/" in low
-            or name.startswith("test_") or ".test." in name or ".spec." in name
+    parts = [p for p in low.split("/") if p]
+    return ("tests" in parts or "__tests__" in parts
+            or name.startswith("test_") or name.endswith("_test.py")
+            or ".test." in name or ".spec." in name
             or name.endswith("_test.go") or name.endswith("_test.rs"))
 
 
@@ -971,12 +1084,25 @@ def _inspect_hygiene(cwd: Optional[str] = None) -> list[str]:
         if label == "diff-check" and not _has_head:
             continue
         ok, out, _rc = _git(root, *argv)
-        if out.strip() and "ambiguous argument" not in out and "unknown revision" not in out:
+        if out.strip() and "ambiguous argument" not in out and "unknown revision" not in out \
+                and "unknown option" not in out and "usage:" not in out.splitlines()[0:1]:
             for line in out.splitlines()[:5]:
-                if "fatal:" in line:
+                if "fatal:" in line or "unknown option" in line or line.startswith("usage:"):
                     continue
                 issues.append(f"{label}: {line[:160]}")
     changed = _changed_files(root)
+    # Added-line trailing whitespace from the diff itself (not whole-file
+    # scans): pre-existing whitespace in a touched file must not block.
+    _added_ws: dict[str, int] = {}
+    okd, outd, _ = _git(root, "diff", "HEAD")
+    if okd:
+        cur = ""
+        for line in (outd or "").splitlines():
+            if line.startswith("+++ "):
+                cur = line[4:].strip().lstrip("b/")
+            elif line.startswith("+") and not line.startswith("+++") and cur:
+                if line[1:].rstrip() != line[1:] and cur not in _added_ws:
+                    _added_ws[cur] = 1
     for f in changed:
         full = Path(root) / f if not Path(f).is_absolute() else Path(f)
         if full.suffix == ".py":
@@ -987,24 +1113,23 @@ def _inspect_hygiene(cwd: Optional[str] = None) -> list[str]:
                 issues.append(f"syntax: {f}: {exc.msg} (line {exc.lineno})")
             except OSError as exc:
                 issues.append(f"unreadable: {f}: {exc}")
-        # untracked files: whitespace check (diff --check skips untracked)
-        if f.startswith("??") or True:
-            try:
-                if full.is_file() and full.stat().st_size < 512_000:
-                    for n, line in enumerate(
-                            full.read_text(encoding="utf-8", errors="replace").splitlines()[:2000], 1):
-                        if line.rstrip() != line:
-                            issues.append(f"trailing whitespace: {f}:{n}")
-                            break
-            except OSError:
-                pass
+        # whitespace: text/source files only, added lines only (untracked
+        # files have no diff hunks, so scan them whole but capped).
+        if full.suffix.lower() in _SOURCE_EXTS and f in _added_ws:
+            issues.append(f"trailing whitespace (added): {f}")
         if re.match(r"^(tmp_|scratch_).*\.(py|mjs|js|sh|txt)$", Path(f).name, re.I):
             issues.append(f"stray tmp artifact: {f}")
     ok3, out3, _ = _git(root, "diff", "HEAD")
     if ok3:
+        cur = ""
         for line in out3.splitlines():
-            if line.startswith("+") and not line.startswith("+++"):
-                if re.search(r"eslint-disable|@ts-ignore|@ts-expect-error|#\\[allow\\(", line):
+            if line.startswith("+++ "):
+                cur = line[4:].strip().lstrip("b/")
+            elif line.startswith("+") and not line.startswith("+++"):
+                # the scanner's own source contains these literals; skip it
+                if "modulator-guard/__init__.py" in cur:
+                    continue
+                if re.search(r"eslint-disable|@ts-ignore|@ts-expect-error|#\[allow\(", line):
                     issues.append(f"warning suppression added: {line.strip()[:120]}")
                     break
     return issues[:12]
@@ -1065,7 +1190,9 @@ def _pre_tool_call(**kwargs: Any) -> Optional[dict[str, str]]:
         _observe_repo_root(st, kwargs)
 
         # --- broad traversal refusal (upstream safety gate) -----------------
-        # NEVER bypassed by the per-session tool (host env only).
+        # NEVER bypassed by the per-session tool (host env only), and NEVER
+        # shadowed: rm -rf / must block even in shadow mode (consensus fix
+        # over upstream shadow parity — safety beats telemetry).
         if tool_name in ("terminal", "execute_code"):
             blob = _command_blob(tool_name, args)
             reason = _broad_traversal_reason(blob, st.get("repo_root"))
@@ -1075,10 +1202,8 @@ def _pre_tool_call(**kwargs: Any) -> Optional[dict[str, str]]:
                     "Refused broad recursive traversal. Narrow the target to a "
                     "specific repo path, then retry."
                 )
-                r = _block_or_shadow(st, "broad_traversal_guard", shadow=shadow, message=msg)
-                if r is not None:
-                    return r
-                return None
+                _mark_fired(st, "broad_traversal_guard", nudge=False)
+                return {"action": "block", "message": msg}
 
         # --- shell-patch gate (bypassable per-session) ----------------------
         if (not bypassed and _cfg("shell_patch_block", True)
@@ -1233,7 +1358,8 @@ def _post_tool_call(**kwargs: Any) -> None:
             blob = _command_blob(tool_name, args)
             test_cmd = _looks_like_test_run(blob)
             if test_cmd:
-                passed = _result_passed(kwargs)
+                # masked commands (`pytest || true`) never count as passing
+                passed = _result_passed(kwargs) and not _command_masks_failure(blob)
                 st.setdefault("test_runs", []).append(
                     {"command": blob.strip()[:300], "passed": passed,
                      "turn": int(st.get("turn") or 0)}
@@ -1278,7 +1404,7 @@ def _brace_balance(content: str) -> tuple[int, int, int]:
         ch = content[i]
         nxt = content[i + 1] if i + 1 < n else ""
         if in_line_comment:
-            if ch == "\\n":
+            if ch == "\n":
                 in_line_comment = False
             i += 1
             continue
@@ -1290,7 +1416,7 @@ def _brace_balance(content: str) -> tuple[int, int, int]:
             i += 1
             continue
         if in_str:
-            if ch == "\\\\":
+            if ch == "\\":
                 i += 2
                 continue
             if ch == in_str:
@@ -1301,7 +1427,7 @@ def _brace_balance(content: str) -> tuple[int, int, int]:
             in_line_comment = True
             i += 2
             continue
-        if ch == "#" and (i == 0 or content[i - 1] in "\\n\\t "):
+        if ch == "#" and (i == 0 or content[i - 1] in "\n\t "):
             in_line_comment = True
             i += 1
             continue
@@ -1309,7 +1435,7 @@ def _brace_balance(content: str) -> tuple[int, int, int]:
             in_block_comment = True
             i += 2
             continue
-        if ch in "'\\\"`":
+        if ch in "'\"`":
             in_str = ch
             i += 1
             continue
@@ -1345,7 +1471,7 @@ def _truncate_note(result: Any, tool_name: str, args: dict) -> Optional[str]:
     if k > 0:
         problems.append(f"{k} unclosed '['")
     tail = content[-400:]
-    if re.search(r"(?:=|\.\.\.|['\"])\\s*$", tail.strip()):
+    if re.search(r"(?:=|\.\.\.|['\"])\s*$", tail.strip()):
         problems.append("dangling expression at EOF")
     ext = Path(path).suffix.lower()
     detail = ""
@@ -1560,9 +1686,9 @@ def _transform_tool_result(**kwargs: Any) -> Optional[str]:
 
         if not notes:
             return None
-        note = "\\n".join(notes)
+        note = "\n".join(notes)
         if isinstance(result, str):
-            return result + "\\n\\n" + note if result.strip() else note
+            return result + "\n\n" + note if result.strip() else note
         return note
 
 
@@ -1749,24 +1875,24 @@ def _certify_tool(args: Any = None, **kwargs: Any) -> str:
 
 
 def _refusal(st: dict[str, Any], rule_id: str, message: str, *, build: bool) -> str:
-    """Upstream shared_completion_refusals cap (1 per session): first refusal
-    counts, subsequent completions pass silently (bounded annoyance).
-    Per-tool completed flags: a build refusal never latches review (and
-    vice versa — review fix)."""
+    """Refusal accounting (consensus fix): the cap bounds the *message*
+    for an identical refusal, never acceptance. Completion is only ever
+    accepted by the gate re-evaluation passing — never by hitting the cap.
+    Counters are per-tool (build refusal cannot consume review's budget).
+    Identical refusals past the cap return the same error (no accept)."""
     raw = _cfg("shared_completion_refusals", 1)
-    cap = int(raw) if isinstance(raw, (int, float)) else 1
-    n = int(st.get("completion_refusals") or 0)
-    if n >= cap:
-        if build:
-            st["completed_build"] = True
-        else:
-            st["completed_review"] = True
-        return json.dumps({"ok": True, "note": "completion accepted (refusal cap reached)", "session": ""})
-    st["completion_refusals"] = n + 1
+    cap = int(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else 1
+    cap = max(cap, 1)
+    key = "completion_refusals_build" if build else "completion_refusals_review"
     counts = st.setdefault("rule_counts", {})
-    counts[rule_id] = int(counts.get(rule_id, 0)) + 1
     acted = st.setdefault("acted", {})
+    counts[rule_id] = int(counts.get(rule_id, 0)) + 1
     acted[rule_id] = int(acted.get(rule_id, 0)) + 1
+    n = int(st.get(key) or 0)
+    if n < cap:
+        st[key] = n + 1
+        st["completion_refusals"] = int(st.get("completion_refusals") or 0) + 1
+    # past cap: same refusal, still not accepted (gates decide on retry)
     return json.dumps({"ok": False, "error": message, "rule": rule_id})
 
 
@@ -1791,7 +1917,8 @@ def _complete_build_tool(args: Any = None, **kwargs: Any) -> str:
         def refuse_or_shadow(rule_id: str, msg: str) -> str:
             if shadow:
                 _mark_shadow(st, rule_id)
-                st["completed_build"] = True
+                # shadow never marks completion: a later non-shadow call
+                # must still evaluate the real gates.
                 return json.dumps({"ok": True, "shadow": True, "would_refuse": rule_id})
             return _refusal(st, rule_id, msg, build=True)
 
@@ -1906,9 +2033,9 @@ def _complete_review_tool(args: Any = None, **kwargs: Any) -> str:
     if st is None:
         return json.dumps({"ok": True, "note": "modulator-guard stateless (no stable session id)"})
     with _lock:
-        st["role"] = "review"
         if _disabled():
             return json.dumps({"ok": True, "note": "modulator-guard disabled"})
+        st["role"] = "review"
         if st.get("completed_review"):
             return json.dumps({"ok": True, "note": "already completed"})
         shadow = _shadow(sid, st)
@@ -1923,12 +2050,19 @@ def _complete_review_tool(args: Any = None, **kwargs: Any) -> str:
         def refuse_or_shadow(rule_id: str, msg: str) -> str:
             if shadow:
                 _mark_shadow(st, rule_id)
-                st["completed_review"] = True
                 return json.dumps({"ok": True, "shadow": True, "would_refuse": rule_id})
             return _refusal(st, rule_id, msg, build=False)
 
         actionable = [f for f in findings if isinstance(f, dict) and f.get("actionable")]
         non_actionable = [f for f in findings if isinstance(f, dict) and not f.get("actionable")]
+
+        # pass verdict must carry zero actionable findings (consensus fix)
+        if verdict == "pass" and actionable:
+            return refuse_or_shadow(
+                "triage_blocking_findings",
+                f"Review completion refused: verdict=pass with "
+                f"{len(actionable)} actionable finding(s). Return needs-fix, "
+                "or demote only with concrete evidence each is benign.")
 
         # escalate_demoted_finding: pass verdict must not bury a real defect
         if verdict == "pass":
@@ -2052,10 +2186,10 @@ def _env_fact_sheet(cwd: Optional[str] = None, *, review: bool = False,
         v = os.environ.get(key)
         if v:
             lines.append(f"env {key}={_truncate_command_for_error(str(v), 60)}")
-    text = "\\n".join(lines)
+    text = "\n".join(lines)
     if len(text) > max_chars:
         half = max_chars // 2
-        text = text[:half] + "\\n...\\n" + text[-(max_chars - half - 5):]
+        text = text[:half] + "\n...\n" + text[-(max_chars - half - 5):]
     return text
 
 
@@ -2141,6 +2275,10 @@ def pre_llm_call(**kwargs: Any) -> Optional[str]:
         with _lock:
             st["nudges_this_turn"] = 0
             if int(st.get("turn") or 0) > 0:
+                return None
+            if _shadow(sid, st):
+                # shadow must not inject: record would-have-fired only
+                _mark_shadow(st, "core_build_contract")
                 return None
             if not _can_fire(st, "core_build_contract"):
                 return None
@@ -2355,6 +2493,17 @@ def register(ctx: Any) -> None:
                     pass
     except Exception:  # noqa: BLE001
         pass
+
+    # BENCH ISOLATION (round-2 review): when MODULATOR_GUARD_OFF is set at
+    # registration time, do NOT register tools/hooks at all. Prior behavior
+    # registered every tool unconditionally, so vanilla A/B arms still saw
+    # modulator_guard_* tools (contamination: vanilla bucket result
+    # literally called complete_build). Hooks check _disabled() anyway;
+    # tools must simply not exist when disabled. Checked BEFORE any
+    # registration so disabled hosts get zero guard surface.
+    if _disabled():
+        logger.info("modulator-guard disabled at registration (env/config); tools/hooks not registered")
+        return
 
     try:
         ctx.register_tool(

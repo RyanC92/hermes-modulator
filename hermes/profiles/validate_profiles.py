@@ -60,9 +60,12 @@ def validate_profile(doc: dict) -> list[str]:
             if not r.get(k):
                 errors.append(f"rules[{i}] missing {k}")
         rid = r.get("id")
-        if rid in seen:
+        if not isinstance(rid, str) or not rid:
+            errors.append(f"rules[{i}] id must be a non-empty string")
+        elif rid in seen:
             errors.append(f"duplicate rule id: {rid}")
-        seen.add(rid)
+        if isinstance(rid, str):
+            seen.add(rid)
         if r.get("primitive") not in ALLOWED_PRIMITIVES:
             errors.append(f"rules[{i}] unknown primitive: {r.get('primitive')}")
         if r.get("pathway") not in ALLOWED_PATHWAYS:
@@ -72,11 +75,17 @@ def validate_profile(doc: dict) -> list[str]:
         if r.get("mode") is not None and r.get("mode") not in ALLOWED_MODES:
             errors.append(f"rules[{i}] unknown mode: {r.get('mode')}")
         md = r.get("max_doses")
-        if md is not None and not (isinstance(md, int) and 0 <= md <= 10):
-            errors.append(f"rules[{i}] max_doses must be int 0..10")
-    comp = doc.get("composition") or {}
-    if not isinstance(comp, dict):
-        errors.append("composition must be an object")
+        if md is not None and not (isinstance(md, int) and not isinstance(md, bool)
+                                   and 0 <= md <= 10):
+            errors.append(f"rules[{i}] max_doses must be int 0..10 (bool rejected)")
+    comp = doc.get("composition")
+    if comp is not None:
+        if not isinstance(comp, dict):
+            errors.append("composition must be an object")
+        else:
+            for ck, cv in comp.items():
+                if not isinstance(ck, str) or not isinstance(cv, (str, int, bool)):
+                    errors.append(f"composition[{ck!r}] must be str/int/bool")
     return errors
 
 
@@ -124,8 +133,21 @@ def main() -> int:
               "(validator must not pass vacuously)", file=sys.stderr)
         return 2
     failed = 0
+    # Exact-set pinning (consensus): every discovered profile MUST be in
+    # EXPECTED_SHA, and every pinned profile MUST be present. An unpinned
+    # or missing profile fails closed instead of passing silently.
+    found = {p.name for p in profiles}
+    expected = set(EXPECTED_SHA)
+    for name in sorted(found - expected):
+        failed += 1
+        print(f"FAIL {name}: not pinned in EXPECTED_SHA")
+    for name in sorted(expected - found):
+        failed += 1
+        print(f"FAIL {name}: pinned profile missing on disk")
     for p in profiles:
-        _, errors = load_and_validate(p, EXPECTED_SHA.get(p.name))
+        if p.name not in EXPECTED_SHA:
+            continue
+        _, errors = load_and_validate(p, EXPECTED_SHA[p.name])
         if errors:
             failed += 1
             print(f"FAIL {p.name}")
