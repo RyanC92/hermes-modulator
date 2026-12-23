@@ -127,6 +127,11 @@ def c7_fifo():
 
 def c7():
     # Deterministic core: queue order + invalid costs + cancel semantics.
+    # Model: reserve() queues when it cannot be satisfied NOW (insufficient
+    # tokens OR queue non-empty) and returns False; it NEVER auto-serves
+    # waiters on refill (no service callback in spec). cancel() drops the
+    # oldest waiter. This pins exactly what the spec states — both bench
+    # arms implemented queue-on-insufficient, which is compliant here.
     TB = fresh()
     c = FakeClock()
     b = TB(2, 1.0, clock=c)
@@ -138,11 +143,15 @@ def c7():
             pass
     assert b.allow(2) is True  # drain to 0
     assert b.reserve(2) is False  # queued (needs 2, has 0)
-    assert b.reserve(1) is False  # queued behind (even though... has 0)
+    assert b.reserve(1) is False  # queued behind (has 0)
     c.t += 1.0  # refill 1 token: head needs 2, still blocked
     assert b.reserve(1) is False  # still behind head: no jumping with 1 token
     assert b.cancel() is True  # drop head waiter (cost 2)
-    assert b.cancel() is True  # drop second waiter
+    # queue now holds [1, 1]: next reserve must still queue behind
+    assert b.reserve(1) is False
+    assert b.cancel() is True  # drop oldest (first cost-1 waiter)
+    assert b.cancel() is True  # drop second cost-1 waiter
+    assert b.cancel() is True  # drop the head-blocked cost-1 waiter
     assert b.cancel() is False  # queue empty
     # after cancelling, a satisfiable reserve succeeds immediately
     assert b.reserve(1) is True

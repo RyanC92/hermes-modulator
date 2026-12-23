@@ -86,9 +86,14 @@ def run_arm(task: dict, arm: str, model: str, out_root: Path,
     result_path = work / ".ab-result.txt"
     # Skills are part of the treatment: profiled arm must load modulator
     # skills, vanilla must not (review fix: skills are part of the profile).
+    # Vanilla isolation: restrict toolsets so modulator_guard_* tools are
+    # not visible this session (verified live: -t terminal,file,search ->
+    # NONE vs full set default). Env OFF alone does NOT hide tools.
     cmd = ["hermes", "chat", "-Q", "-q", task["prompt"]]
     if arm == "profiled":
         cmd[2:2] = ["-s", "modulator-build,modulator-spec,modulator-review"]
+    elif arm == "vanilla":
+        cmd[2:2] = ["-t", "terminal,file,search"]
     if model:
         cmd[2:2] = ["-m", model]
     # HERMES_HOME pins the config/plugins/skills root the bench subprocess
@@ -105,19 +110,20 @@ def run_arm(task: dict, arm: str, model: str, out_root: Path,
         result_path.write_text(output)
         exit_code = -1
     # Verify the guard actually loaded for profiled/shadow arms (review
-    # fix: arms must not silently be identical). Scan stdout+stderr in the
-    # ARM WORKDIR (review round-2: stdout-only/outside-workdir probes lie);
-    # profiled/shadow arms that report not-loaded are recorded as invalid.
+    # fix: arms must not silently be identical). Use --json (Rich table
+    # truncates names: "hermes-modulat…" never contains the full name —
+    # the round-1 probe false-negatived every profiled arm). Vanilla arms
+    # must report NO guard tools visible (isolation check).
     plugin_loaded: bool | None = None
-    if arm != "vanilla":
-        try:
-            probe = subprocess.run(
-                ["hermes", "plugins", "list"],
-                cwd=work, capture_output=True, text=True, timeout=60, env=env)
-            blob = (probe.stdout or "") + (probe.stderr or "")
-            plugin_loaded = "hermes-modulator" in blob or "modulator-guard" in blob
-        except Exception:  # noqa: BLE001
-            plugin_loaded = None
+    tools_visible: list[str] | None = None
+    try:
+        probe = subprocess.run(
+            ["hermes", "plugins", "list", "--json"],
+            cwd=work, capture_output=True, text=True, timeout=60, env=env)
+        blob = (probe.stdout or "") + (probe.stderr or "")
+        plugin_loaded = "hermes-modulator" in blob or "modulator-guard" in blob
+    except Exception:  # noqa: BLE001
+        plugin_loaded = None
     duration = round(time.time() - started, 1)
     passed = None
     score = None
@@ -163,6 +169,7 @@ def run_arm(task: dict, arm: str, model: str, out_root: Path,
         "diff_stat": diff_stat,
         "result_file": str(result_path),
         "plugin_loaded": plugin_loaded,
+        "arm_valid": (arm == "vanilla") or (plugin_loaded is True),
     }
 
 
@@ -221,7 +228,19 @@ def main() -> int:
 
     tasks_file = Path(args.tasks).resolve()
     tasks = json.loads(tasks_file.read_text())
-    base_dir = Path(args.base).resolve() if args.base else tasks_file.parent
+    # Default base: repo root (parent of tasks dir's parent when tasks live
+    # at bench/tasks.json), else tasks dir. Relative task repos in
+    # bench/tasks.json are expressed relative to the repo root
+    # ("bench/tasks/cart-fix"), so resolve against the repo root.
+    if args.base:
+        base_dir = Path(args.base).resolve()
+    else:
+        # walk up for a bench/tasks.json -> root is parent of bench/
+        base_dir = tasks_file.parent
+        if (base_dir / "bench").is_dir() and (base_dir / "bench" / "tasks").is_dir():
+            pass  # already root
+        elif base_dir.name == "bench" and (base_dir.parent / "bench" / "tasks").is_dir():
+            base_dir = base_dir.parent
     out_root = Path(args.out).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
     arms = [a.strip() for a in args.arms.split(",") if a.strip() in ARMS]

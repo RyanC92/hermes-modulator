@@ -379,9 +379,25 @@ def _recursive_targets(cmd: str, args: list[str]) -> list[str]:
 
 
 def _resolve_target(t: str, cwd: Path, home: Path) -> Optional[Path]:
-    if not t or "$" in t:
+    """Expand ~, $HOME/${HOME}, $PWD, $HOME-ish vars, then resolve.
+    Unresolvable $-bearing targets (unknown vars) return None (fail open
+    for exotic vars; $HOME/$PWD are always resolvable)."""
+    if not t:
         return None
-    t2 = t
+    t2 = t.strip().strip("'\"")
+    # trailing glob on a directory target: strip /* suffix for resolution
+    # (/*, /home/* -> /, /home) so root/home globs resolve broadly.
+    if t2.endswith("/*"):
+        t2 = t2[:-2] or "/"
+    # expand known vars
+    t2 = t2.replace("${HOME}", str(home)).replace("$HOME", str(home))
+    t2 = t2.replace("${PWD}", str(cwd)).replace("$PWD", str(cwd))
+    if "$" in t2:
+        # unknown variable: expand what we can via os.path, else give up
+        expanded = os.path.expandvars(t2)
+        if "$" in expanded:
+            return None
+        t2 = expanded
     if t2 == "~":
         t2 = str(home)
     elif t2.startswith("~/"):
@@ -393,6 +409,51 @@ def _resolve_target(t: str, cwd: Path, home: Path) -> Optional[Path]:
         return p.resolve()
     except Exception:  # noqa: BLE001
         return p
+
+
+_WRAPPER_CMDS = {"sudo", "env", "timeout", "nice", "nohup", "xargs", "stdbuf"}
+
+
+def _unwrap_command(toks: list[str]) -> tuple[str, list[str]]:
+    """Strip leading env assignments + wrappers (sudo/env/timeout/nice/
+    nohup/xargs, with their args) to find the real command. Returns
+    (cmd, args) or ('', []). Review fix: `sudo rm -rf /`,
+    `FOO=1 timeout 5 rm -rf /` must not evade the traversal gate."""
+    idx = 0
+    n = len(toks)
+    while idx < n:
+        tok = toks[idx]
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=\S*", tok):
+            idx += 1
+            continue
+        name = Path(tok).name
+        if name in _WRAPPER_CMDS:
+            idx += 1
+            # skip wrapper flags/args
+            if name == "env":
+                while idx < n and (toks[idx].startswith("-")
+                                   or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=\S*", toks[idx])):
+                    idx += 1
+            elif name == "timeout":
+                # timeout [flags] DURATION cmd...
+                while idx < n and toks[idx].startswith("-"):
+                    idx += 1
+                if idx < n:
+                    idx += 1  # the duration token
+            elif name == "sudo":
+                while idx < n and toks[idx].startswith("-"):
+                    idx += 1
+                    # -u user / -g group take a value
+                    if idx >= 2 and toks[idx - 1] in ("-u", "-g", "-h", "-p") and idx < n:
+                        idx += 1
+            elif name == "xargs":
+                while idx < n and toks[idx].startswith("-"):
+                    idx += 1
+            continue
+        break
+    if idx >= n:
+        return "", []
+    return Path(toks[idx]).name, toks[idx + 1:]
 
 
 def _is_broad_target(abs_t: Path, cwd: Path, home: Path) -> bool:
@@ -2355,6 +2416,17 @@ def register(ctx: Any) -> None:
                     pass
     except Exception:  # noqa: BLE001
         pass
+
+    # BENCH ISOLATION (round-2 review): when MODULATOR_GUARD_OFF is set at
+    # registration time, do NOT register tools/hooks at all. Prior behavior
+    # registered every tool unconditionally, so vanilla A/B arms still saw
+    # modulator_guard_* tools (contamination: vanilla bucket result
+    # literally called complete_build). Hooks check _disabled() anyway;
+    # tools must simply not exist when disabled. Checked BEFORE any
+    # registration so disabled hosts get zero guard surface.
+    if _disabled():
+        logger.info("modulator-guard disabled at registration (env/config); tools/hooks not registered")
+        return
 
     try:
         ctx.register_tool(
