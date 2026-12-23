@@ -70,20 +70,30 @@ def _git_baseline(work: Path) -> None:
 
 
 def run_arm(task: dict, arm: str, model: str, out_root: Path,
-            timeout_s: int = 900) -> dict:
+            timeout_s: int = 900, repo: str = "") -> dict:
+    repo_path = Path(repo).expanduser()
+    if not repo_path.is_absolute():
+        repo_path = (Path.cwd() / repo_path).resolve()
     work = out_root / arm / task["id"]
     work.parent.mkdir(parents=True, exist_ok=True)
     if work.exists():
         shutil.rmtree(work)
-    shutil.copytree(task["repo"], work, symlinks=True,
+    shutil.copytree(repo_path, work, symlinks=True,
                     ignore=shutil.ignore_patterns("node_modules"))
     _git_baseline(work)
     env = _arm_env(arm)
     started = time.time()
     result_path = work / ".ab-result.txt"
+    # Skills are part of the treatment: profiled arm must load modulator
+    # skills, vanilla must not (review fix: skills are part of the profile).
     cmd = ["hermes", "chat", "-Q", "-q", task["prompt"]]
+    if arm == "profiled":
+        cmd[2:2] = ["-s", "modulator-build,modulator-spec,modulator-review"]
     if model:
         cmd[2:2] = ["-m", model]
+    # HERMES_HOME pins the config/plugins/skills root the bench subprocess
+    # sees. Env passes through _arm_env; use the bench host's home.
+    env["HERMES_HOME"] = str(Path.home() / ".hermes")
     try:
         proc = subprocess.run(cmd, cwd=work, env=env, capture_output=True,
                               text=True, timeout=timeout_s)
@@ -197,6 +207,10 @@ def main() -> int:
     run_p.add_argument("--model", default="")
     run_p.add_argument("--out", default="ab-out")
     run_p.add_argument("--arms", default=",".join(ARMS))
+    run_p.add_argument("--base", default="",
+                       help="Base dir for relative task repo paths "
+                            "(default: tasks file dir). Fixes cwd-dependent "
+                            "resolution when run from outside the repo.")
     sum_p = sub.add_parser("summary")
     sum_p.add_argument("out_dir")
     args = ap.parse_args()
@@ -205,14 +219,20 @@ def main() -> int:
         print(json.dumps(summarize(Path(args.out_dir)), indent=2))
         return 0
 
-    tasks = json.loads(Path(args.tasks).read_text())
+    tasks_file = Path(args.tasks).resolve()
+    tasks = json.loads(tasks_file.read_text())
+    base_dir = Path(args.base).resolve() if args.base else tasks_file.parent
     out_root = Path(args.out).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
     arms = [a.strip() for a in args.arms.split(",") if a.strip() in ARMS]
     for arm in arms:
         results = []
         for task in tasks:
-            r = run_arm(task, arm, args.model, out_root)
+            repo_val = str(task.get("repo") or "")
+            repo_path = Path(repo_val)
+            if not repo_path.is_absolute():
+                repo_path = (base_dir / repo_path).resolve()
+            r = run_arm(task, arm, args.model, out_root, repo=str(repo_path))
             results.append(r)
             print(f"{arm} {task['id']}: passed={r['passed']} "
                   f"score={r.get('score')}/{r.get('total_checks')} "
