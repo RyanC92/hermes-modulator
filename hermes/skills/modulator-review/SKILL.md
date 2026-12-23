@@ -15,8 +15,10 @@ metadata:
 
 Port of PathGuided/pi-modulator `modulator-review` to Hermes tools.
 Read-only audit; never modify tracked source/tests. Pi's
-`modulator_complete_review` becomes the structured JSON verdict in your reply
-(or a kanban review handoff when the task is on a board).
+`modulator_complete_review` maps to the Hermes tool
+`modulator_guard_complete_review` (call it with your verdict + findings;
+it enforces the review gates). Without the plugin, fall back to the
+structured JSON verdict in your reply (or a kanban review handoff).
 
 ## When to Use
 

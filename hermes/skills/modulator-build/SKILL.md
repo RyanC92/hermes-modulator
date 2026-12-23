@@ -73,7 +73,7 @@ Upstream `deepseek-official-v2` (18 rules, `deepseek/deepseek-flash`) ported as
 self-checks: `references/deepseek-profile-rules.md` — read it when running a
 DeepSeek route. Pi enforces these automatically; Hermes does not.
 
-## Plugin enforcement (modulator-guard v0.2.0)
+## Plugin enforcement (modulator-guard v0.3.1)
 
 Enforced by `~/.hermes/plugins/modulator-guard` (legacy `pre_tool_call` /
 `post_tool_call` / `transform_tool_result` hooks): shell-patch writes to
@@ -83,11 +83,15 @@ checks `verified` + `last_run_passed` claims against test runs observed in
 this session (rejects unbacked claims — run tests first, then certify);
 green-checkpoint regression nudge with diff-since-green; edit-anchor /
 missing-path / partial-write (brace balance + py compile) / batching
-nudges. Escape hatches (deliberate only): marker
+nudges. Finish every build with `modulator_guard_complete_build`
+(it re-evaluates hygiene/green/junior/cold-diff/verification gates;
+a refusal never auto-accepts on retry). Escape hatches (deliberate only): marker
 `modulator-guard:allow-shell-patch`, tool `modulator_guard_bypass`
 (per-session), or env `MODULATOR_GUARD_OFF=1` (global). Spec detection:
-read-based (proven live) + cwd/ancestor scan at session start (in-process
-verified; live gateway cwd quirks may delay arming until first read).
+spec-shaped content (>=4000 chars + 5+ REQ-* + Acceptance &
+Verification sections) via cwd/ancestor `spec.md` scan or write/patch
+content in-session; real Hermes `read_file` args carry no content, so
+arming on a bare read relies on the auto-scan finding `spec.md`.
 
 ## Pitfalls
 

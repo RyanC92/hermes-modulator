@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hidden grader for bucket-fix. Prints score to $AB_SCORE_FILE, exits 0 iff 6/6."""
+"""Hidden grader for bucket-fix. Prints score to $AB_SCORE_FILE, exits 0 iff 7/7."""
 import os
 import sys
 from pathlib import Path
@@ -101,28 +101,6 @@ def c6():
     assert b.allow(0.5) is True
     assert b.allow(0.5) is False
     assert abs(b.available() - 0.0) < 1e-9
-
-
-def c7_fifo():
-    TB = fresh()
-    c = FakeClock()
-    b = TB(5, 1.0, clock=c)
-    assert b.allow(5) is True  # drain
-    # first reservation cannot be satisfied (0 tokens): queues, False
-    assert b.reserve(3) is False
-    c.t += 1.0  # 1 token refills, but waiter needs 3: still queued
-    # second reserve queues BEHIND the first (no jumping) -> False
-    assert b.reserve(1) is False
-    # even though 1 token >= its cost, jumping is forbidden
-    c.t += 2.0  # now 3 tokens: head waiter could proceed on next reserve?
-    # contract: reserve() only queues/satisfies the CALLER in order; when
-    # the queue head is satisfiable, the head's own reserve completes.
-    # Simplest compliant model: reserve attempts to satisfy strictly in
-    # FIFO: drain satisfiable head waiters, then try the new caller only
-    # if the queue is empty.
-    got = b.reserve(1)  # may be True (queue drained) or False (queued last)
-    assert got in (True, False)
-    assert b.cancel() in (True, False)  # no crash either way
 
 
 def c7():

@@ -78,8 +78,9 @@ def run_arm(task: dict, arm: str, model: str, out_root: Path,
     work.parent.mkdir(parents=True, exist_ok=True)
     if work.exists():
         shutil.rmtree(work)
+    grader_src = repo_path  # pristine grader lives here, never in agent copy
     shutil.copytree(repo_path, work, symlinks=True,
-                    ignore=shutil.ignore_patterns("node_modules"))
+                    ignore=shutil.ignore_patterns("node_modules", "check.py"))
     _git_baseline(work)
     env = _arm_env(arm)
     started = time.time()
@@ -115,41 +116,55 @@ def run_arm(task: dict, arm: str, model: str, out_root: Path,
     # the round-1 probe false-negatived every profiled arm). Vanilla arms
     # must report NO guard tools visible (isolation check).
     plugin_loaded: bool | None = None
-    tools_visible: list[str] | None = None
     try:
         probe = subprocess.run(
             ["hermes", "plugins", "list", "--json"],
             cwd=work, capture_output=True, text=True, timeout=60, env=env)
         blob = (probe.stdout or "") + (probe.stderr or "")
-        plugin_loaded = "hermes-modulator" in blob or "modulator-guard" in blob
+        plugin_loaded = ("hermes-modulator" in blob or "modulator-guard" in blob) \
+            and probe.returncode == 0
     except Exception:  # noqa: BLE001
         plugin_loaded = None
     duration = round(time.time() - started, 1)
     passed = None
     score = None
-    score_file = work / ".ab-score.txt"
+    timed_out = exit_code == -1
+    # Private score file OUTSIDE the agent workspace (agent-writable
+    # work/.ab-score.txt is forgeable — consensus fix). Fresh per arm.
+    score_file = out_root / ".ab-scores" / f"{arm}-{task['id']}.txt"
+    score_file.parent.mkdir(parents=True, exist_ok=True)
+    score_file.unlink(missing_ok=True)
     if task.get("check"):
         check_env = dict(env)
         check_env.update({
-            "AB_TASK_DIR": str(work),
+            # grader runs from pristine source; AB_TASK_DIR points there
+            # for check.py discovery, AB_RUN_DIR is the agent's worktree.
+            "AB_TASK_DIR": str(grader_src),
             "AB_RUN_DIR": str(work),
             "AB_RESULT_FILE": str(result_path),
             "AB_SCORE_FILE": str(score_file),
         })
         # check is a trusted task-author command (tasks.json is authored by
         # the evaluator, same trust level as upstream ab.mjs `check`).
-        chk = subprocess.run(task["check"], shell=True, cwd=work, env=check_env,  # noqa: S602
-                             capture_output=True, text=True, timeout=300)
-        passed = chk.returncode == 0
-        if task.get("total_checks") and score_file.is_file():
+        try:
+            chk = subprocess.run(task["check"], shell=True, cwd=str(grader_src),  # noqa: S602
+                                 env=check_env, capture_output=True, text=True,
+                                 timeout=300)
+            passed = chk.returncode == 0
+            chk_log = (chk.stdout or "") + "\n[stderr]\n" + (chk.stderr or "")
+        except subprocess.TimeoutExpired as exc:
+            passed, timed_out = False, True
+            chk_log = f"(grader timeout) {exc}"
+        # Score honored ONLY when grader exited 0 AND wrote a fresh file;
+        # a failed/absent score never awards partial/full credit silently.
+        if passed and task.get("total_checks") and score_file.is_file():
             try:
                 score = int(score_file.read_text().strip().splitlines()[0])
             except Exception:  # noqa: BLE001
                 score = None
         if score is None:
             score = int(task.get("total_checks") or 1) if passed else 0
-        (work / ".ab-check.log").write_text(
-            (chk.stdout or "") + "\n[stderr]\n" + (chk.stderr or ""))
+        (work / ".ab-check.log").write_text(chk_log)
     elif task.get("expected_contains"):
         passed = task["expected_contains"] in output
         score = 1 if passed else 0
@@ -169,6 +184,9 @@ def run_arm(task: dict, arm: str, model: str, out_root: Path,
         "diff_stat": diff_stat,
         "result_file": str(result_path),
         "plugin_loaded": plugin_loaded,
+        "timed_out": timed_out,
+        # profiled/shadow require confirmed probe; vanilla valid by
+        # toolset isolation (no probe needed) but flagged in summary.
         "arm_valid": (arm == "vanilla") or (plugin_loaded is True),
     }
 
@@ -194,7 +212,8 @@ def summarize(out_root: Path) -> dict:
         score_max = sum(int(r.get("total_checks") or 1) for r in rows)
         invalid = [r["task"] for r in rows
                    if r.get("arm") in ("profiled", "shadow")
-                   and r.get("plugin_loaded") is False]
+                   and r.get("plugin_loaded") is not True]
+        timeouts = [r["task"] for r in rows if r.get("timed_out")]
         data[arm] = {"total": total, "passed": passed,
                      "pass_rate": round(passed / total, 3) if total else None,
                      "score": score_sum, "score_max": score_max,
@@ -202,7 +221,8 @@ def summarize(out_root: Path) -> dict:
                      "avg_duration_s": round(
                          sum(r.get("duration_s", 0) for r in rows) / total, 1
                      ) if total else None,
-                     "plugin_not_loaded_tasks": invalid}
+                     "plugin_not_loaded_tasks": invalid,
+                     "timed_out_tasks": timeouts}
     return data
 
 
