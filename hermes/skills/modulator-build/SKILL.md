@@ -45,6 +45,12 @@ Fallback (plugin off): emit the JSON matrix/certification in your reply.
 
    Every REQ maps to a test file or command + at least one edge/fault case
    that fails if the behavior is missing or subtly wrong.
+
+   An invalid matrix returns an error that says what to fix. Correct the
+   payload and submit it again before you edit. (Hermes deviation: the
+   guard blocks the first production edit until a valid matrix is filed —
+   it checks submission, not only content; upstream v1 checks submitted
+   matrices only.)
 3. **Native edits only.** Use Hermes `patch`/`write_file` for source+tests.
    Never patch source through `terminal` shell (`cat <<EOF`, `sed -i`,
    `perl -pi`, inline writers) — modulates DeepSeek's shell-patching habit.
@@ -56,7 +62,9 @@ Fallback (plugin off): emit the JSON matrix/certification in your reply.
    no brittle UI-copy/CSS/DOM assertions. Keep best-green: if edits regress
    a passing run, diff since last green (`git diff <sha>`) and repair/restore
    before finishing. Check `git status` + `git diff --check`; remove stray
-   temp/debug files + unjustified suppressions.
+   temp/debug files + unjustified suppressions. Read your full diff with
+   `git diff HEAD` (`--stat`/`--name-only` do not show the changes) and
+   re-read any untracked files before finishing.
 5. **Certification + completion.** After the final passing run, call
    `modulator_guard_certify` (or emit this JSON block when the plugin is off):
 
@@ -64,8 +72,26 @@ Fallback (plugin off): emit the JSON matrix/certification in your reply.
    {"verified_requirements":[{"req_id":"REQ-1","status":"verified","last_run_passed":true,"last_run_command":"npm test"}],"self_review":{"baseline_tests_intact":true,"no_untested_clauses":true,"boundary_and_fault_paths_checked":true}}
    ```
 
+   Include every requirement ID from the matrix. The certification is
+   rejected if an entry is missing, not verified, or has no passing
+   command. Fix the requirement and re-run its command; never mark an
+   unverified requirement as verified. If a gap remains, skip the
+   certification and report the gap in `notes`.
+
    Then report: summary (files -> verified REQs), exact tests_run commands,
    residual caveats. Never finish on red or with an untested clause.
+
+6. **Rejecting a review finding (upstream `2fa7b60`).** If an isolated
+   review returns `needs-fix`, check each finding against the spec and the
+   user's requests before changing code. Fix the correct ones. For each
+   incorrect finding, include it in `rejected_findings` on
+   `modulator_guard_complete_build` with **exactly one** of:
+   - `requirement`: quote the exact words of the spec/user request that
+     contradict the finding;
+   - `evidence`: cite `path:line` + at least 8 exact characters from that
+     line (factual-error case).
+
+   The user sees each rejection and verifies the interpretation.
 
 ## DeepSeek profile rules
 

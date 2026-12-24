@@ -542,9 +542,11 @@ def _broad_traversal_reason(blob: str, repo_root: Optional[str] = None) -> Optio
 # ---------------------------------------------------------------------------
 
 # Upstream habit-guards TEST_CMD_RE / UNIT_TEST_CMD_RE, adapted: allow
-# `cd x && npm test`, env prefixes, npx, python -m unittest, bash test.sh.
+# `cd x && npm test`, env prefixes, npx, python -m unittest, bash test.sh,
+# and timeout/time wrappers (upstream shell-command.mjs, 2ee0ff4).
 _TEST_CMD_RE = re.compile(
     r"(?:^|[;&|\n]\s*)(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*"
+    r"(?:g?timeout\s+(?:\S+\s+)*\d+(?:\.\d+)?[smhd]?\s+|time\s+)?"
     r"(?:node\s+(?:[^;\n|&]*--test\b|[^;\n|&]*\.(?:test|spec)\.[A-Za-z0-9]+)"
     r"|npm\s+(?:run\s+)?test\b|pnpm\s+(?:run\s+)?test\b|yarn\s+(?:run\s+)?test\b"
     r"|bun\s+test\b|vitest\b|jest\b|pytest\b"
@@ -557,7 +559,22 @@ _TEST_CMD_RE = re.compile(
 
 def _looks_like_test_run(blob: str) -> Optional[str]:
     m = _TEST_CMD_RE.search(blob or "")
-    return m.group(0).strip() if m else None
+    if not m:
+        return None
+    matched = m.group(0).strip()
+    # Fail-closed wrapper gate (review consensus): a timeout/time wrapper
+    # that does not fully unwrap (unknown options, --help/-h, missing
+    # duration) never counts as a test run — `timeout --help npm test`
+    # exits 0 without running tests (upstream 2ee0ff4).
+    low = matched.lower()
+    if "timeout" in low or low.startswith("time "):
+        unwrapped = _strip_time_wrappers(" ".join(matched.split()))
+        if "timeout" in unwrapped.lower() and "npm" not in unwrapped.split(" ", 1)[0]:
+            # wrapper survived but the underlying command is a test runner:
+            # only accept when unwrapping actually consumed the wrapper.
+            if unwrapped == " ".join(matched.split()):
+                return None
+    return matched
 
 
 # Shell operators that mask a failing test's exit code (`pytest || true`,
@@ -573,20 +590,63 @@ def _command_masks_failure(blob: str) -> bool:
     return bool(_MASKING_OP_RE.search(blob or ""))
 
 
+def _strip_time_wrappers(c: str) -> str:
+    """Strip leading `time`/`timeout [-k/-s/--flags] <duration>` wrappers,
+    keeping env assignments. Upstream `shell-command.mjs` unwrapCommand
+    (2ee0ff4): `timeout 60 npm test` and `npm test` are the same check.
+    Unknown timeout options are left in place (fail closed: no match)."""
+    duration = r"(?:\d+\.?\d*|\.\d+)[smhd]?"
+    # env assignments prefix: preserve them while unwrapping
+    env = ""
+    m = re.match(r"^((?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)", c)
+    if m:
+        env, c = m.group(1), c[m.end():]
+    for _ in range(4):
+        if re.match(r"^time\s+", c):
+            c = re.sub(r"^time\s+", "", c); continue
+        m2 = re.match(r"^(?:timeout|gtimeout)\b(.*)$", c)
+        if not m2:
+            break
+        rest = m2.group(1)
+        # consume known-benign flags; stop at `--`
+        while True:
+            rest = rest.lstrip()
+            fm = re.match(r"^(--kill-after=\S+|--signal=\S+|-k\S+|-s\S+|--kill-after|--signal|--verbose|--foreground|--preserve-status|-v)\s+", rest)
+            if fm:
+                flag = fm.group(1)
+                if flag in ("--kill-after", "--signal"):
+                    new_rest = re.sub(r"^\S+\s+\S+\s+", "", rest, count=1)
+                    if new_rest == rest:  # flag+value are the whole command: stop
+                        break
+                    rest = new_rest
+                else:
+                    rest = rest[fm.end():]
+                continue
+            if rest.startswith("-- "):
+                rest = rest[3:]; break
+            break
+        dm = re.match(r"^" + duration + r"\s+(.+)$", rest)
+        if not dm:
+            break  # unknown option or no duration: leave wrapper (no match)
+        c = dm.group(1)
+    return (env + c).strip()
+
+
 def _norm_command(cmd: str) -> str:
     """Normalize a command for exact matching: collapse whitespace, strip
     leading env assignments and `cd ... &&` prefixes, drop trailing args
     beyond the test token? No — exact full command after normalization of
-    whitespace + env/cd stripping. Cross-check requires equality."""
+    whitespace + env/cd stripping. Cross-check requires equality.
+    Leading `time`/`timeout <dur>` wrappers are also stripped (upstream
+    shell-command.mjs, 2ee0ff4) so wrapped and bare runs match."""
     c = " ".join((cmd or "").split())
-    # strip leading `cd <path> &&` / `cd <path>;`
     c = re.sub(r"^cd\s+\S+\s*(?:&&|;)\s*", "", c)
     while True:
         m = re.match(r"^[A-Za-z_][A-Za-z0-9_]*=\S+\s+", c)
         if not m:
             break
         c = c[m.end():]
-    return c.strip()
+    return _strip_time_wrappers(c).strip()
 
 
 def _command_matches(claimed: str, observed: str) -> bool:
@@ -1475,6 +1535,12 @@ def _truncate_note(result: Any, tool_name: str, args: dict) -> Optional[str]:
         problems.append("dangling expression at EOF")
     ext = Path(path).suffix.lower()
     detail = ""
+    if ext == ".json":
+        # Upstream 73bd359: flag truncated JSON, but configs complete apart
+        # from comments/trailing commas/BOM are not truncated.
+        problem = _json_truncation_problem(content)
+        if problem:
+            problems.append(problem)
     if ext == ".py":
         try:
             compile(content, path or "<write>", "exec")
@@ -1496,6 +1562,87 @@ def _truncate_note(result: Any, tool_name: str, args: dict) -> Optional[str]:
         f"{', '.join(problems)}.{detail} Re-emit the complete file (or close "
         "the block) and re-verify syntax before continuing."
     )
+
+
+def _jsonc_to_json(source: str) -> str:
+    """Blank BOM, // and /* */ comments and trailing commas (positions kept).
+    Upstream 73bd359 jsoncToJson. Raises SyntaxError on unterminated block
+    comment so incomplete files still read as truncated."""
+    src2 = source.replace("^\ufeff", " ", 1) if source.startswith("\ufeff") else source
+    if src2 == source and source.startswith("\ufeff"):
+        src2 = " " + source[1:]
+    out: list[str] = []
+    i, n = 0, len(src2)
+    in_str = False
+    esc = False
+    while i < n:
+        ch = src2[i]
+        nxt = src2[i + 1] if i + 1 < n else ""
+        if in_str:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True; out.append(ch); i += 1; continue
+        if ch == "/" and nxt == "/":
+            while i < n and src2[i] not in ("\n", "\r"):
+                out.append(" "); i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            close = src2.find("*/", i + 2)
+            if close == -1:
+                raise SyntaxError(f"Unterminated block comment at position {i}")
+            end = close + 2
+            out.extend(" " if c != "\n" else "\n" for c in src2[i:end])
+            i = end
+            continue
+        out.append(ch); i += 1
+    s = "".join(out)
+    # trailing commas: blank a comma whose next non-space is } or ] and
+    # whose previous non-space is a value terminator (not { [ ,)
+    res: list[str] = []
+    in_str = False; esc = False
+    for j, ch in enumerate(s):
+        if in_str:
+            res.append(ch)
+            if esc: esc = False
+            elif ch == "\\": esc = True
+            elif ch == '"': in_str = False
+            continue
+        if ch == '"':
+            in_str = True; res.append(ch); continue
+        if ch == ",":
+            k = j + 1
+            while k < len(s) and s[k].isspace(): k += 1
+            p = j - 1
+            while p >= 0 and s[p].isspace(): p -= 1
+            if k < len(s) and s[k] in "}]" and p >= 0 and s[p] not in "[{,":
+                res.append(" "); continue
+        res.append(ch)
+    return "".join(res)
+
+
+def _json_truncation_problem(content: str) -> Optional[str]:
+    """Return a truncated-JSON problem string, or None when the file parses
+    (strictly, or as jsonc-complete). Upstream 73bd359 checkJson."""
+    try:
+        json.loads(content)
+        return None
+    except Exception:
+        pass
+    try:
+        json.loads(_jsonc_to_json(content))
+        return None  # complete apart from jsonc extras: never truncated
+    except SyntaxError:
+        return "json: unterminated comment"
+    except Exception as exc:  # noqa: BLE001
+        return f"json parse error: {exc}"
 
 
 def _result_text(result: Any) -> str:
@@ -1779,7 +1926,12 @@ def _matrix_tool(args: Any = None, **kwargs: Any) -> str:
             if len(str(r.get("clause") or "").strip()) < 8:
                 bad.append(f"row[{rid}]: missing concrete spec clause summary (8+ chars)")
             edge = r.get("edge_or_fault_cases")
-            if not isinstance(edge, list) or not edge:
+            # Upstream 926cb2d: a single string normalizes to a one-item list.
+            if isinstance(edge, str) and edge.strip():
+                edge = [edge]
+                r["edge_or_fault_cases"] = edge
+            if not isinstance(edge, list) or not edge or not all(
+                    isinstance(c, str) and c.strip() for c in edge):
                 bad.append(f"row[{rid}]: must list at least one edge/error/fault case")
             planned = str(r.get("planned_test_file") or "").strip()
             verify = str(r.get("verification_command") or "").strip()
@@ -1823,9 +1975,12 @@ def _certify_tool(args: Any = None, **kwargs: Any) -> str:
                 errs.append(f"row[{i}] is not an object")
                 continue
             rid = v.get("req_id")
-            if not rid:
-                errs.append(f"row[{i}] missing req_id")
+            if not isinstance(rid, str) or not rid.strip():
+                errs.append(f"row[{i}] missing req_id (expected a non-empty string)")
                 continue
+            # Upstream 926cb2d: status aliases normalize before validation.
+            if v.get("status") in ("pass", "passed"):
+                v["status"] = "verified"
             if rid in by_id:
                 errs.append(f"duplicate certification: {rid}")
             by_id[rid] = v
@@ -1921,6 +2076,38 @@ def _complete_build_tool(args: Any = None, **kwargs: Any) -> str:
                 # must still evaluate the real gates.
                 return json.dumps({"ok": True, "shadow": True, "would_refuse": rule_id})
             return _refusal(st, rule_id, msg, build=True)
+
+        # rejected_findings (upstream 2fa7b60): builder disputes review
+        # findings. Validated + recorded for the user; does not gate.
+        rejected = merged.get("rejected_findings") or []
+        if rejected and not isinstance(rejected, list):
+            return refuse_or_shadow(
+                "verification_gate",
+                "Build completion refused (rejected_findings): must be a list.")
+        if rejected and isinstance(rejected, list) and len(rejected) > 20:
+            return refuse_or_shadow(
+                "verification_gate",
+                "Build completion refused (rejected_findings): at most 20 entries.")
+        if rejected and isinstance(rejected, list):
+            for i, rf in enumerate(rejected):
+                if not isinstance(rf, dict):
+                    return refuse_or_shadow(
+                        "verification_gate",
+                        f"Build completion refused (rejected_findings): entry[{i}] "
+                        "is not an object.")
+                has_req = bool(str(rf.get("requirement") or "").strip())
+                has_ev = bool(str(rf.get("evidence") or "").strip())
+                if has_req == has_ev:
+                    return refuse_or_shadow(
+                        "verification_gate",
+                        f"Build completion refused (rejected_findings): entry[{i}] "
+                        "needs exactly one of requirement or evidence.")
+                if has_ev and not re.search(r"[\w./-]+:\d+:", str(rf.get("evidence") or "")):
+                    return refuse_or_shadow(
+                        "verification_gate",
+                        f"Build completion refused (rejected_findings): entry[{i}] "
+                        "evidence must cite path:line (e.g. src/a.py:12: ...).")
+            st["rejected_findings"] = rejected
 
         # hygiene gate (scoped to session repo)
         if _cfg("hygiene_gate", True):
@@ -2246,6 +2433,7 @@ def _metrics_tool(args: Any = None, **kwargs: Any) -> str:
             "bypass_reason": st.get("bypass_reason"),
             "repo_root": st.get("repo_root"),
             "spec_seen": bool(st.get("spec_seen")),
+            "rejected_findings": st.get("rejected_findings") or [],
         })
 
 
@@ -2396,6 +2584,15 @@ _COMPLETE_BUILD_SCHEMA = {
             "summary": {"type": "string", "description": "Files changed mapped to verified requirements."},
             "tests_run": {"type": "array", "items": {"type": "string"},
                           "description": "Exact verification commands executed and observed passing."},
+            "rejected_findings": {
+                "type": "array",
+                "description": "Review findings disputed with evidence (upstream 2fa7b60); exactly one of requirement|evidence per entry.",
+                "items": {"type": "object", "properties": {
+                    "finding": {"type": ["integer", "string"]},
+                    "requirement": {"type": "string"},
+                    "evidence": {"type": "string"}},
+                    "required": ["finding"]},
+            },
             "notes": {"type": "string"},
         },
         "required": ["summary"],
