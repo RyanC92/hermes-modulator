@@ -844,6 +844,51 @@ def test_bundled_packs_digests_verify():
         assert d["digest"] == compute_pack_digest(d), p
 
 
+def test_adapter_shaped_runs_fire_regressed_detector():
+    # DeepSeek review HIGH: _v2_test_run_obs emits whole-check runs
+    # (failed_cases=[]); the detector must accrue the None bucket from them.
+    from modulator_v2.helpers import record_test_run
+    from modulator_v2.registry import det_tests_regressed_twice
+    checks: dict = {}
+    record_test_run(checks, {"command": "npm test", "passed": True,
+                             "exit_code": 0, "failed_cases": []})
+    record_test_run(checks, {"command": "npm test", "passed": False,
+                             "exit_code": 1, "failed_cases": []})
+    ev = {"type": "tool_result", "role": "build",
+          "observations": {"test_runs": [{"command": "npm test", "passed": False,
+                                           "exit_code": 1, "failed_cases": []}]}}
+    st = {"testChecks": checks, "history": []}
+    out = det_tests_regressed_twice(ev, st)
+    assert out["matched"] is True, out
+    assert out["facts"]["regressed_check"] == "npm test"
+    fev = {"type": "finish", "finish_status": "attempt", "role": "build",
+           "observations": {"git": {"dirty": True,
+                                    "diff_sha256": "sha256:" + "b" * 64}}}
+    assert det_tests_regressed_twice(fev, st)["matched"] is True
+
+
+def test_model_condition_malformed_shapes_fail_closed():
+    # DeepSeek review MED: string include/exclude must not match everything.
+    from modulator_v2.validators import (matches_model_condition as m,
+                                         validate_rule_pack)
+    assert m({"exclude": "gpt-5"}, "gpt-5") is False
+    assert m({"include": "gpt-5*"}, "gpt-5") is False
+    assert m({"include": ["gpt-5*"], "exclude": ["gpt-5-mini"]}, "gpt-5") is True
+    pack = {
+        "schema_version": "pathguided-modulator-rule-pack/v2",
+        "pack_id": "x-test", "layer": "universal", "version": "1.0.0",
+        "owner": "t", "rules": [{
+            "id": "r1", "pack": "universal", "description": "d",
+            "when": {"event": "tool_result", "role": "build",
+                     "model": {"include": "gpt-5*"}, "detector": "always"},
+            "do": {"tell": "hi"},
+        }],
+    }
+    res = validate_rule_pack(pack)
+    assert not res["ok"], res
+    assert any("when.model.include" in i["path"] for i in res["issues"]), res["issues"]
+
+
 if __name__ == "__main__":
     import traceback
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

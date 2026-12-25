@@ -85,6 +85,14 @@ def matches_model_condition(cond: Any, model: Any) -> bool:
                 return False
             if matches_model_condition(MODEL_GROUPS[group], model):
                 return False
+        # Malformed shapes fail closed (match nothing) — same policy as
+        # unknown exclude_group; validators reject these at load time.
+        if inc is not None and not (isinstance(inc, (list, tuple)) and inc
+                                    and all(isinstance(x, str) and x for x in inc)):
+            return False
+        if exc is not None and not (isinstance(exc, (list, tuple)) and exc
+                                    and all(isinstance(x, str) and x for x in exc)):
+            return False
         # Exclusions always win over inclusions (upstream semantics).
         if isinstance(exc, (list, tuple)) and exc:
             if any(_model_pattern_match(x, target) for x in exc if isinstance(x, str)):
@@ -315,6 +323,13 @@ def _validate_rule(rule: Any, idx: int, layer: Any, issues: list[dict],
                 if k not in ("include", "exclude", "exclude_group"):
                     issues.append(_issue(E["UNKNOWN_KEY"], f"{base}.when.model.{k}",
                                          f"{base}.when.model.{k}: unknown key", rid))
+            for _mk in ("include", "exclude"):
+                if _mk in mc:
+                    _mv = mc[_mk]
+                    if not (isinstance(_mv, list) and _mv
+                            and all(isinstance(x, str) and x for x in _mv)):
+                        issues.append(_issue(E["INVALID_TYPE"], f"{base}.when.model.{_mk}",
+                                             f"{base}.when.model.{_mk}: expected non-empty string[]", rid))
             if not mc:
                 issues.append(_issue(E["MISSING_REQUIRED"], f"{base}.when.model",
                                      f'{base}.when.model: model condition must specify at least one of '

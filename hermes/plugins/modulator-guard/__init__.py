@@ -278,7 +278,11 @@ def _v2_test_run_obs(st: dict[str, Any], matched: Optional[str],
         "command": matched,
         "passed": bool(passed),
         "exit_code": 0 if passed else 1,
-        "failed_cases": [] if passed else [f"{matched} (failed)"],
+        # Whole-check failure (empty failed_cases) so record_test_run accrues
+        # the None bucket — per-case names are unknown at this adapter seam,
+        # and a synthetic "<cmd> (failed)" name would never enter the
+        # passed-only case set (upstream recordTestRun semantics).
+        "failed_cases": [],
     }
     if head_rev:
         run["revision_sha256"] = head_rev

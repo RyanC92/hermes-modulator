@@ -304,7 +304,7 @@ def det_tests_regressed_twice(event, state, params_or_origin=None):
         cases = entry.get("cases") or {}
         failed_names = case_names(run.get("failed_cases")) if run.get("failed_cases") else {None}
         for name in failed_names:
-            rec = cases.get(name) if name is not None else None
+            rec = cases.get(name) if name is not None else cases.get(None)
             count = (rec.get("count") if isinstance(rec, dict) else None) or 0
             if count < min_regressions:
                 continue
