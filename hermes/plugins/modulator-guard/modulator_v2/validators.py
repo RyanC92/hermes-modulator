@@ -57,10 +57,27 @@ def _is_num(v: Any) -> bool:
 # Model conditions (upstream matchesModelCondition / normalizeModelId)
 # ---------------------------------------------------------------------------
 
+_RE_VARIANT_SUFFIX = re.compile(
+    r":(?:thinking|off|minimal|low|medium|high|xhigh|max|free|exacto|nitro|floor|online|extended|0|1)$", re.I)
+_RE_BEDROCK_VENDOR_PREFIX = re.compile(
+    r"^(?:[a-z-]+\.)?(anthropic|openai|amazon|meta|mistral|cohere|deepseek)\.", re.I)
+
+
 def normalize_model_id(model: Any) -> str:
+    """Port of upstream normalizeModelId (canonical segment only): strips
+    variant suffixes, router/provider path prefixes, and the Bedrock
+    vendor prefix (`us.anthropic.claude-opus-4-6-v1:0` -> `claude-opus-4-6-v1`)."""
     if not isinstance(model, str):
         return ""
-    return model.strip().lower().split("/")[-1].split(":")[0].strip()
+    s = model.strip().lower()
+    if not s:
+        return ""
+    s = _RE_VARIANT_SUFFIX.sub("", s)
+    last = s.split("/")[-1].strip()
+    m = _RE_BEDROCK_VENDOR_PREFIX.match(last)
+    if m:
+        last = last[m.end():]
+    return last.strip()
 
 
 def _model_pattern_match(pattern: str, target: str) -> bool:

@@ -111,6 +111,8 @@ def _exit_code_proves(pattern: str, command: Optional[str]) -> bool:
     """
     if not command or not isinstance(pattern, str) or not pattern:
         return False
+    if not command_match(pattern, command):
+        return False
     segs = _split_shell(command)
     if not segs:
         return True
@@ -136,9 +138,9 @@ def _exit_code_proves(pattern: str, command: Optional[str]) -> bool:
         for last in range(first, len(segs)):
             lo = 0 if first == 0 else segs[first][2]
             hi = len(command) if last == len(segs) - 1 else segs[last][3]
-            # Trailing terminator is part of the slice (upstream trims only
-            # a trailing ';' from the splitter, pattern may still name it).
-            if command_match(pattern, command[lo:hi]) or command_match(pattern, command[lo:hi] + (segs[last][1] or "")):
+            # Upstream slices the original text verbatim; splitter end
+            # positions exclude the operator (leading whitespace preserved).
+            if command_match(pattern, command[lo:hi]):
                 found = last
                 break
         lasts.append(found)
