@@ -401,13 +401,15 @@ def _failed_checks_at_finish(event: dict, state: dict) -> dict:
 def det_tests_green(event, state, params_or_origin=None):
     event = _ev(event)
     checks = collect_test_checks(event, state if isinstance(state, dict) else {})
-    entries = [(k, v) for k, v in checks.items() if v.get("runs")]
+    entries = [(k, v) for k, v in checks.items() if isinstance(v, dict) and v.get("cases")]
     if not entries:
         return detector_result(False)
     for _key, entry in entries:
-        latest = (entry.get("runs") or [])[-1]
-        if latest.get("passed") is not True or latest.get("failed_cases"):
+        if entry.get("failing"):
             return detector_result(False)
+        for rec in (entry.get("cases") or {}).values():
+            if isinstance(rec, dict) and (rec.get("count") or 0) > 0:
+                return detector_result(False)
     return detector_result(True)
 
 
@@ -744,6 +746,43 @@ def det_esm_import_fixed_cleanly(event, state, params_or_origin=None):
 
 
 # ---------------------------------------------------------------------------
+# stack-signal + git-status detectors (upstream stack-signal.mjs /
+# git-status.mjs — adapter supplies stack_signals facts; Hermes adapter
+# does not yet, so these match nothing until it does, but packs validate)
+# ---------------------------------------------------------------------------
+
+_STACK_SIGNAL_VALUES = ("go-generate", "prisma-client")
+_RE_GIT_STATUS_CMD = re.compile(r"^git[ \t]+status[ \t]+(?:--short|-s|-sb|-bs|--porcelain(?:=v1)?)$")
+_RE_GIT_DIRTY = re.compile(r"^(?:\?\?|[MADRCUT][MADRCUT ]| [MADRCUT]) [^\r\n]+$", re.M)
+
+
+def det_stack_signal(event, state, params_or_origin=None):
+    event = _ev(event)
+    params = _params(params_or_origin)
+    signal = params.get("signal")
+    if signal not in _STACK_SIGNAL_VALUES:
+        return detector_result(False)
+    signals = _facts(event).get("stack_signals")
+    return detector_result(bool(
+        event.get("path") and _tool(event) in ("read", "edit", "write")
+        and event.get("is_error") is False
+        and not is_cancelled_or_timed_out(event)
+        and event.get("exit_code") in (None, 0)
+        and isinstance(signals, list) and signal in signals))
+
+
+def det_git_status_changes(event, state, params_or_origin=None):
+    event = _ev(event)
+    cmd = str(event.get("command") or "").strip()
+    return detector_result(bool(
+        _tool(event) == "bash" and event.get("is_error") is False
+        and not is_cancelled_or_timed_out(event)
+        and event.get("exit_code") == 0
+        and _RE_GIT_STATUS_CMD.match(cmd)
+        and _RE_GIT_DIRTY.search(_output_text(event))))
+
+
+# ---------------------------------------------------------------------------
 # stack-elixir detectors
 # ---------------------------------------------------------------------------
 
@@ -1000,6 +1039,8 @@ _reg("node_esm_ts_import_error", det_node_esm_import_error)
 _reg("esm_import_fixed_cleanly", det_esm_import_fixed_cleanly, expect=True)
 _reg("elixir_source_edited", det_elixir_source_edited)
 _reg("elixir_compile_or_test_passed_for_head", det_elixir_passed, expect=True)
+_reg("stack_signal", det_stack_signal)
+_reg("git_status_changes", det_git_status_changes)
 
 TRANSFORM_DEFS: dict[str, dict[str, Any]] = {
     "compact_output": {"name": "compact_output", "target": "output",

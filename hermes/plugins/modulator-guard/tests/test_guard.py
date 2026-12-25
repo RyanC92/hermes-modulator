@@ -868,7 +868,6 @@ def test_adapter_shaped_runs_fire_regressed_detector():
 
 
 def test_model_condition_malformed_shapes_fail_closed():
-    # DeepSeek review MED: string include/exclude must not match everything.
     from modulator_v2.validators import (matches_model_condition as m,
                                          validate_rule_pack)
     assert m({"exclude": "gpt-5"}, "gpt-5") is False
@@ -887,6 +886,62 @@ def test_model_condition_malformed_shapes_fail_closed():
     res = validate_rule_pack(pack)
     assert not res["ok"], res
     assert any("when.model.include" in i["path"] for i in res["issues"]), res["issues"]
+
+
+def test_review_round2_seam_fixes():
+    # Reviewer round-2 traced regressions (all must stay fixed):
+    # 1) det_tests_green must clear after recovery (no stale runs key).
+    # 2) stack_signal/git_status_changes registered -> Go pack activates.
+    # 3) masked (* | tail / & wait) runs must not satisfy expect.command
+    #    via the test_runs seam.
+    # 4) adapter captures model from pre_llm_call into v2 events.
+    from modulator_v2.helpers import record_test_run
+    from modulator_v2.registry import (Registry, det_stack_signal,
+                                       det_git_status_changes, det_tests_green)
+    reg = Registry()
+    assert reg.has_detector("stack_signal")
+    assert reg.has_detector("git_status_changes")
+    # 1) green clears after a passing run following failures.
+    checks: dict = {}
+    record_test_run(checks, {"command": "npm test", "passed": True, "failed_cases": []})
+    record_test_run(checks, {"command": "npm test", "passed": False, "exit_code": 1, "failed_cases": []})
+    st = {"testChecks": checks, "history": []}
+    ev = {"type": "tool_result", "role": "build", "observations": {"test_runs": []}}
+    assert det_tests_green(ev, st)["matched"] is False
+    record_test_run(checks, {"command": "npm test", "passed": True, "failed_cases": []})
+    assert det_tests_green(ev, st)["matched"] is True
+    # 2) stack_signal fires only with adapter-supplied facts.
+    sev = {"type": "tool_result", "tool": "read", "path": "x.go", "is_error": False,
+           "exit_code": 0, "observations": {"facts": {"stack_signals": ["go-generate"]}}}
+    assert det_stack_signal(sev, {}, {"signal": "go-generate"})["matched"] is True
+    assert det_stack_signal(sev, {}, {"signal": "prisma-client"})["matched"] is False
+    gev = {"type": "tool_result", "tool": "bash", "command": "git status --short",
+           "is_error": False, "exit_code": 0, "content": " M src/a.py\n?? new.txt\n",
+           "observations": {}}
+    assert det_git_status_changes(gev, {})["matched"] is True
+    # 3) obligation seam: masked runs rejected even with a passing test_run.
+    from modulator_v2.obligations import _check_expect_command
+    obl = {"origin": {}}
+    for masked in ("npm test | tail", "npm test & wait", "npm test || true"):
+        evm = {"type": "tool_result", "is_error": False, "exit_code": 0,
+               "command": masked,
+               "observations": {"test_runs": [{"command": "npm test", "passed": True,
+                                                "exit_code": 0, "failed_cases": []}],
+                                "facts": {}}}
+        assert _check_expect_command("npm test", evm, obl, {}, {}) is False, masked
+    ev_ok = {"type": "tool_result", "is_error": False, "exit_code": 0,
+             "command": "npm test",
+             "observations": {"test_runs": [{"command": "npm test", "passed": True,
+                                              "exit_code": 0, "failed_cases": []}],
+                              "facts": {}}}
+    assert _check_expect_command("npm test", ev_ok, obl, {}, {}) is True
+    # 4) model capture seam.
+    sid = _v2_sid("modelcapture")
+    mg.pre_llm_call(session_id=sid, model="gpt-5-mini")
+    st2 = mg._state(sid)
+    assert st2.get("model") == "gpt-5-mini", st2.get("model")
+    ev2 = mg._v2_base_event(st2, sid, "build")
+    assert ev2.get("model") == "gpt-5-mini", ev2
 
 
 if __name__ == "__main__":

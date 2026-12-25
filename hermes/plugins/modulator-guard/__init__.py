@@ -299,7 +299,7 @@ def _v2_base_event(st: dict[str, Any], sid: str, role: str) -> dict[str, Any]:
         "role": role,
         "turn": seq["turn"],
         "seq": seq["seq"],
-        "model": None,
+        "model": st.get("model"),
         "observations": {},
     }
 
@@ -3065,6 +3065,11 @@ def pre_llm_call(**kwargs: Any) -> Optional[str]:
             return None
         with _lock:
             st["nudges_this_turn"] = 0
+            # Capture the active model for v2 events (exclude_group rules
+            # need it; without it every model matches every condition).
+            _model = kwargs.get("model") or kwargs.get("model_id")
+            if isinstance(_model, str) and _model:
+                st["model"] = _model
             if int(st.get("turn") or 0) > 0:
                 return None
             if _shadow(sid, st):

@@ -380,7 +380,9 @@ def _check_expect_command(pattern: Any, event: dict, obligation: dict,
         if is_superseded(revision, obligation.get("origin"), superseded):
             return False
     return bool(run.get("passed")) and (run.get("exit_code") is None or run.get("exit_code") == 0) \
-        and not run.get("failed_cases") and _exit_code_proves(str(pattern), run.get("command"))
+        and not run.get("failed_cases") \
+        and _exit_code_proves(str(pattern), run.get("command")) \
+        and _exit_code_proves(str(pattern), event.get("command"))
 
 
 def evaluate_obligations_for_event(*, session: dict, obligations_map: dict,
@@ -409,6 +411,8 @@ def evaluate_obligations_for_event(*, session: dict, obligations_map: dict,
             try:
                 outcome_raw = detector["run"](event, state, when.get("params"))
             except Exception:  # noqa: BLE001
+                # Keep the trigger deferred (detector fault must not silently
+                # drop the finish recheck); the obligation stays open.
                 continue
             result = parse_detector_outcome(outcome_raw)
             if result["unknown"]:
