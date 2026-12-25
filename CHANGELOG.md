@@ -5,6 +5,12 @@ All notable changes to `@pathguided/pi-modulator` (and the Hermes fork) will be 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [hermes 0.5.0] - 2026-12-25
+
+### Added (v2 engine port)
+- **v2 rule engine in the Hermes guard** (`modulator_v2/` + bundled `packs/`): contracts (constants/patterns/validators, fail-closed), state/obligations/conflicts/timing core, detector helpers + registry (universal/review/file-check/TS/Elixir + 5 transforms), pack loader/resolver with team>stack>universal precedence, SHA-256 trust store for repo packs, budget ceilings clamp-never-relax, JSONL record store, explain. 17 universal rules active with truthful Hermes caps (`tell`, `change_output`, `refuse_call`, `refuse_finish`); 4 rules explicitly disabled (`limit-root-search-time`, `limit-test-time`, `limit-command-time` need `change_input`; `fresh-self-review` needs `isolated_review`) — visible in metrics `v2.unsupported_rules`, never silently dropped. Hermes `pre_tool_call` covers the tool_call refuse (check-and-act atomicity deviation), `transform_tool_result` covers `change_output` (compact/store-and-reference applied from the post_tool_call evaluation, no double-fire); `modulator_guard_complete_build` adds a v2 finish gate. Engine failure disables v2 for the session (fail-closed, error in metrics) and legacy gates continue.
+- Guard tests 40/40 (5 new v2 tests: digest tamper, unapproved repo pack + privilege key, ceiling clamp, engine wiring + metrics, compact/store transform).
+
 ## [hermes 0.4.0] - 2026-12-24
 
 Daily upstream realign to `74b51ce` (68 commits since fork base `d31263d` reviewed; full list in the commit history `d31263d..74b51ce`).

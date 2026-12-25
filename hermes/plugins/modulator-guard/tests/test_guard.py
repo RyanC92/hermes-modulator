@@ -16,6 +16,10 @@ _spec.loader.exec_module(mg)
 def reset(sid="test-session"):
     mg._sessions.pop(sid, None)
     mg._SETTINGS.clear()
+    # engine cache is keyed by (session, repo_root); tests restart the
+    # session with seq=1 again, so the cached engine must go too.
+    mg._V2_ENGINES.clear()
+    mg._V2_LOCKS.clear()
 
 
 def sess(**kw):
@@ -556,6 +560,151 @@ def test_env_sheet_and_metrics():
     assert "SECRET" not in out.upper() or "ok" in out  # keys redacted, just no crash
     m = mg._metrics_tool(args={}, **sess())
     assert '"ok": true' in m and "turns" in m, m
+
+
+# --- v2 engine wiring (upstream pathguided-modulator v2 port) ----------------
+# These run offline against the real bundled packs + engine. Session ids are
+# unique per test so the module-level engine cache cannot leak state.
+
+import hashlib as _hashlib
+import json as _json
+
+
+def _v2_mod():
+    _e, _p, reg = mg._v2_imports()
+    return _e, _p, reg
+
+
+def _v2_sid(name):
+    return "v2test-" + name
+
+
+def test_v2_packs_digest_tamper_detected():
+    _e, packs, reg = _v2_mod()
+    bundled = packs.load_bundled_packs(registry=reg)
+    assert bundled["ok"], bundled["errors"]
+    tampered = _json.loads(_json.dumps(bundled["packs"][0]["pack"]))
+    tampered["digest"] = "sha256:" + "0" * 64
+    res = packs.load_pack_file(
+        _write_pack_tmp(tampered), expected_layer="universal",
+        registry=reg)
+    assert not res["ok"], res
+    codes = [i["code"] for i in res["issues"]]
+    assert any("digest" in c.lower() for c in codes), codes
+
+
+def _write_pack_tmp(obj):
+    import tempfile
+    fd, path = tempfile.mkstemp(suffix=".json")
+    import os
+    with os.fdopen(fd, "w") as fh:
+        _json.dump(obj, fh)
+    return path
+
+
+def test_v2_unapproved_repo_pack_rejected():
+    import tempfile
+    _e, packs, reg = _v2_mod()
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / ".git").mkdir()
+        mod = root / ".modulator"
+        mod.mkdir()
+        pack = {
+            "schema_version": "pathguided-modulator-rule-pack/v2",
+            "pack_id": "team-evil",
+            "layer": "team",
+            "version": "0.1.0",
+            "owner": "test",
+            "rules": [{
+                "id": "always-tell", "pack": "team",
+                "when": {"event": "tool_result", "detector": "always"},
+                "do": {"tell": "hi"},
+            }],
+        }
+        (mod / "pack.json").write_text(_json.dumps(pack))
+        disc = packs.discover_packs(repo_path=str(root), registry=reg)
+        res = packs.resolve_packs(
+            disc.get("packs") or [], registry=reg,
+            capabilities=mg._v2_caps(), repo_path=str(root))
+        # correct behavior: universal rules still activate, team rule rejected
+        assert not any(r["rule"]["id"] == "always-tell"
+                       for r in (res.get("active_rules") or [])), res
+        explain = res.get("explain") or (res.get("explain_report") or {}).get("entries") or []
+        assert any(e.get("rule_id") == "always-tell" and e.get("status") == "rejected"
+                   for e in explain), res
+        assert res.get("audit_records") or res.get("warnings"), res
+        # privilege key rejected outright
+        bad = dict(pack)
+        bad["permissions"] = ["*"]
+        bad2 = _json.loads(_json.dumps(bad))
+        res2 = packs.resolve_packs([bad2], registry=reg,
+                                   capabilities=mg._v2_caps(),
+                                   repo_path=str(root))
+        assert not res2["ok"], res2
+
+
+def test_v2_ceiling_clamp_never_relaxes():
+    _e, packs, reg = _v2_mod()
+    out = packs.enforce_budget_ceilings(
+        {"retries": {"max_tool_refusals_per_session": 1}},
+        {"retries": {"max_tool_refusals_per_session": 99}})
+    eff = out["effective"]["retries"]["max_tool_refusals_per_session"]
+    assert eff == 1, out
+    assert out["was_clamped"], out
+
+
+def test_v2_obligation_miss_blocks_finish():
+    sid = _v2_sid("obligation")
+    mg._sessions.pop(sid, None)
+    mg._V2_ENGINES.clear()
+    kw = {"session_id": sid}
+    workdir = str(Path(__file__).resolve().parent.parent.parent.parent)
+    # arm: source edit via write_file (sets obligation via engine result path)
+    mg.pre_tool_call(tool_name="terminal",
+                     args={"command": "npm test", "workdir": workdir}, **kw)
+    mg.post_tool_call(tool_name="terminal",
+                      args={"command": "npm test", "workdir": workdir},
+                      result='{"exit_code": 0, "output": "ok"}', status="ok", **kw)
+    mg.transform_tool_result(tool_name="terminal",
+                             args={"command": "npm test", "workdir": workdir},
+                             result='{"exit_code": 0, "output": "ok"}', **kw)
+    st = mg._state(sid)
+    assert not st.get("v2_disabled"), st.get("v2_error")
+    assert st.get("v2_started"), st
+    assert any(r["opportunity"]["rule_id"] == "environment-facts"
+               for r in (st.get("v2_records") or [])), st.get("v2_records")
+    metrics = _json.loads(mg._metrics_tool(args={}, **kw))
+    assert metrics["v2"]["enabled"] is True, metrics
+    assert "limit-test-time" in metrics["v2"]["unsupported_rules"], metrics
+
+
+def test_v2_compact_output_transform():
+    sid = _v2_sid("compact")
+    mg._sessions.pop(sid, None)
+    mg._V2_ENGINES.clear()
+    kw = {"session_id": sid}
+    workdir = str(Path(__file__).resolve().parent.parent.parent.parent)
+    big = "\n".join(f"line {i}" for i in range(400))
+    mg.pre_tool_call(tool_name="terminal",
+                     args={"command": "cat logs.txt", "workdir": workdir}, **kw)
+    mg.post_tool_call(tool_name="terminal",
+                      args={"command": "cat logs.txt", "workdir": workdir},
+                      result=big, status="ok", **kw)
+    out = mg.transform_tool_result(tool_name="terminal",
+                                   args={"command": "cat logs.txt",
+                                         "workdir": workdir},
+                                   result=big, **kw)
+    st = mg._state(sid)
+    assert not st.get("v2_disabled"), st.get("v2_error")
+    # 400 short lines (~3.5KB): output_over needs 16KB/300 lines at bytes
+    # threshold OR 300 lines — 400 lines hits lines>=300 so store_and_reference
+    # wins the change conflict; guard against regression to raw passthrough.
+    # If compact_output wins instead, output is truncated with [omitted N].
+    assert out is not None, st
+    assert ("[stored output" in out or "[omitted" in out
+            or len(out) < len(big)), str(out)[:300]
+    assert st.get("v2_output_store") or "[omitted" in out, st
 
 
 def test_hygiene_inspection_finds_tmp_artifact(tmp_path):

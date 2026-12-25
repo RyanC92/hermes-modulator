@@ -1,0 +1,72 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-go",
+  "layer": "stack",
+  "version": "1.0.0",
+  "owner": "pathguided",
+  "digest": "sha256:9df5f085dbf9940a55f0a2616498ed930f1ccea337769e421ff04fa2469c7e71",
+  "description": "Conservative stack pack for Go modules.",
+  "rules": [
+    {
+      "id": "go-check-before-finish",
+      "pack": "stack",
+      "description": "Require a passing Go test, vet or build run over all packages on the current code after a Go edit.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "detector": "files_edited",
+        "params": {
+          "globs": [
+            "**/*.go",
+            "**/go.mod",
+            "**/go.work"
+          ],
+          "exclude_globs": [
+            "**/vendor/**"
+          ]
+        }
+      },
+      "do": {
+        "tell": "Go code or a module file changed. Before finishing, run `go test ./...`, or `go vet ./...` if the tests cannot run here."
+      },
+      "expect": {
+        "detector": "command_passed_for_head",
+        "params": {
+          "command_patterns": [
+            "go test ./...",
+            "go test * ./...",
+            "go test ./... *",
+            "go test * ./... *",
+            "go vet ./...",
+            "go vet * ./...",
+            "go vet ./... *",
+            "go vet * ./... *",
+            "go build ./...",
+            "go build * ./...",
+            "go build ./... *",
+            "go build * ./... *",
+            "make test"
+          ],
+          "exclude_command_patterns": [
+            "* -n *",
+            "* -h"
+          ],
+          "project_files": [
+            "go.mod"
+          ]
+        },
+        "within_turns": 10
+      },
+      "if_ignored": {
+        "refuse": "The current Go code has no passing check. In the folder with `go.mod`, run `go test ./...`, or `go vet ./...` if the tests cannot run here. Check all packages, without a pipe, and fix what your changes broke."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "go",
+        "verification"
+      ]
+    }
+  ]
+}

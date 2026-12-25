@@ -5,3 +5,5 @@ coverage/
 .modulator/
 dist/
 *.tgz
+
+__pycache__/

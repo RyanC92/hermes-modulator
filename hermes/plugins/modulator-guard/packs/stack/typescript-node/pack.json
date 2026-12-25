@@ -1,0 +1,75 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-typescript-node",
+  "layer": "stack",
+  "version": "1.0.0",
+  "owner": "pathguided",
+  "digest": "sha256:378d81256ea0d92003591289be39fe808191849a43bacb1c37569475806bc612",
+  "description": "TypeScript on Node.js stack pack enforcing head-verified typechecking before build finish and clean Node ESM relative import extension recovery.",
+  "rules": [
+    {
+      "id": "ts-typecheck-before-finish",
+      "pack": "stack",
+      "description": "Require a passing project typecheck for the current revision after TypeScript source or tsconfig edits.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit",
+          "write",
+          "bash"
+        ],
+        "detector": "ts_source_edited"
+      },
+      "do": {
+        "tell": "TypeScript inputs changed. Run the project's typecheck before finishing. Tests can strip types without checking them."
+      },
+      "expect": {
+        "detector": "ts_typecheck_passed_for_head",
+        "within_turns": 10
+      },
+      "if_ignored": {
+        "refuse": "TypeScript source or tsconfig files changed since the last passing typecheck. Run the repository's typecheck command and resolve compiler errors before finishing."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "typescript",
+        "node",
+        "typecheck",
+        "verification"
+      ]
+    },
+    {
+      "id": "ts-node-esm-import-extension",
+      "pack": "stack",
+      "description": "Guide recovery from Node ESM relative import extension errors without weakening module or typecheck settings.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "node_esm_ts_import_error"
+      },
+      "do": {
+        "tell": "Fix the failing relative import using the target's emitted extension, such as .js or .mjs. Preserve the project's module and typecheck settings."
+      },
+      "expect": {
+        "detector": "esm_import_fixed_cleanly",
+        "within_turns": 4
+      },
+      "limit": {
+        "per_session": 2,
+        "cooldown_turns": 3
+      },
+      "tags": [
+        "typescript",
+        "node",
+        "esm",
+        "recovery"
+      ]
+    }
+  ]
+}

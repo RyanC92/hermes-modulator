@@ -1,0 +1,83 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-elixir",
+  "layer": "stack",
+  "version": "1.0.0",
+  "owner": "pathguided",
+  "digest": "sha256:b4c3387ad969f325ded1c243fd9bdbd74b6d62e75908711c0d990a36ff2cd09d",
+  "description": "Conservative starter stack pack for Elixir projects using Mix and ExUnit.",
+  "rules": [
+    {
+      "id": "elixir-mix-exunit-guidance",
+      "pack": "stack",
+      "description": "Provide concise Mix and ExUnit workflow guidance for affordable models at the start of Elixir build sessions.",
+      "when": {
+        "event": "start",
+        "role": "build",
+        "model": {
+          "exclude": [
+            "claude-opus-*",
+            "claude-sonnet-*",
+            "claude-fable-*",
+            "claude-mythos-*",
+            "gpt-5*",
+            "gpt-6*",
+            "gpt-*-latest",
+            "o3*",
+            "o4*",
+            "gemini-2.5-pro*",
+            "gemini-3*-pro*",
+            "gemini-pro-latest",
+            "gemini-*argon*",
+            "gemini-*carbon*",
+            "gemini-*neon*"
+          ]
+        },
+        "detector": "always"
+      },
+      "do": {
+        "tell": "Iterate with targeted `mix test <file_test.exs>` runs. Leave generated `_build/` and `deps/` files untouched. Verify the final changes with Mix compilation or the relevant ExUnit tests."
+      },
+      "tags": [
+        "elixir",
+        "mix",
+        "exunit",
+        "start"
+      ]
+    },
+    {
+      "id": "elixir-compile-and-test-before-finish",
+      "pack": "stack",
+      "description": "Require a passing Mix compile or ExUnit test check for the current revision after Elixir source or Mix configuration edits.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit",
+          "write",
+          "bash"
+        ],
+        "detector": "elixir_source_edited"
+      },
+      "do": {
+        "tell": "Elixir source or Mix configuration changed. Run `mix compile --warnings-as-errors` or the relevant `mix test` suite before finishing. In PowerShell, run `mix.bat` instead of `mix`."
+      },
+      "expect": {
+        "detector": "elixir_compile_or_test_passed_for_head",
+        "within_turns": 10
+      },
+      "if_ignored": {
+        "refuse": "The current Elixir changes need a passing check. Run `mix compile --warnings-as-errors` or the relevant `mix test` suite and resolve failures before finishing. In PowerShell, run `mix.bat` instead of `mix`, which hides failures there."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "elixir",
+        "mix",
+        "exunit",
+        "verification"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,96 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-python-pytest",
+  "layer": "stack",
+  "version": "1.0.0",
+  "owner": "pathguided",
+  "digest": "sha256:fa6fc146bf8a27dad13a06291dd66d7a6ff041b026cac9576a7f2ef9b9ac2a6c",
+  "description": "Conservative stack pack for Python projects that configure pytest.",
+  "rules": [
+    {
+      "id": "python-pytest-before-finish",
+      "pack": "stack",
+      "description": "Require a passing run of the whole pytest suite on the current code after a Python edit.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "detector": "files_edited",
+        "params": {
+          "globs": [
+            "**/*.py",
+            "**/*.pyi",
+            "**/pyproject.toml"
+          ],
+          "exclude_globs": [
+            "**/.venv/**",
+            "**/venv/**",
+            "**/site-packages/**"
+          ]
+        }
+      },
+      "do": {
+        "tell": "Python code changed. Before finishing, run the whole suite with `pytest`, through the project's own runner if it has one (for example `uv run pytest`)."
+      },
+      "expect": {
+        "detector": "command_passed_for_head",
+        "params": {
+          "command_patterns": [
+            "pytest",
+            "pytest *",
+            ".venv/bin/pytest",
+            "venv/bin/pytest",
+            ".venv/Scripts/pytest",
+            "venv/Scripts/pytest",
+            "uv run pytest",
+            "poetry run pytest",
+            "pdm run pytest",
+            "pipenv run pytest",
+            "tox",
+            "uv run tox",
+            "make test"
+          ],
+          "exclude_command_patterns": [
+            "pytest* */*",
+            "pytest *.py*",
+            "pytest *::*",
+            "pytest* -k*",
+            "pytest* -m *",
+            "pytest* --co",
+            "pytest* --co *",
+            "pytest* --collect-only*",
+            "pytest* --lf*",
+            "pytest* --last-failed*",
+            "pytest* --sw*",
+            "pytest* --stepwise*",
+            "pytest* --deselect*",
+            "pytest* --ignore*",
+            "pytest* --fixtures*",
+            "pytest* --markers*",
+            "pytest* --setup-only*",
+            "pytest* --setup-plan*",
+            "pytest* -h"
+          ],
+          "project_files": [
+            "pyproject.toml",
+            "pytest.ini",
+            "tox.ini",
+            "setup.cfg",
+            "setup.py"
+          ]
+        },
+        "within_turns": 10
+      },
+      "if_ignored": {
+        "refuse": "The current Python code has no passing test run. Run the whole suite with `pytest` or the project's own runner (for example `uv run pytest`), without a pipe, and fix what your changes broke."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "python",
+        "pytest",
+        "verification"
+      ]
+    }
+  ]
+}

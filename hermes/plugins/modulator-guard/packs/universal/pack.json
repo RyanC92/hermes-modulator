@@ -1,0 +1,770 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-universal",
+  "layer": "universal",
+  "version": "2.0.0",
+  "owner": "pathguided",
+  "digest": "sha256:07637bbcd25bc417fb5b60861e6b7557166e644a21d74477bd74626b5eac7094",
+  "description": "Clean, hint-free universal defaults for chat, build, and review sessions. Provides low-cost recovery and output hygiene in chat, workhorse habit reminders with frontier model exclusions, and verification and gated isolated self-review in build and review.",
+  "rules": [
+    {
+      "id": "environment-facts",
+      "pack": "universal",
+      "description": "Supply adapter-captured workspace environment facts once in the static start prefix for build and review sessions.",
+      "when": {
+        "event": "start",
+        "role": [
+          "build",
+          "review"
+        ],
+        "detector": "always"
+      },
+      "do": {
+        "tell": "{facts}"
+      },
+      "tags": [
+        "start",
+        "context"
+      ]
+    },
+    {
+      "id": "review-brief",
+      "pack": "universal",
+      "description": "Supply the adapter-assembled review scope and diff summary once at the start of an isolated review session.",
+      "when": {
+        "event": "start",
+        "role": "review",
+        "detector": "always"
+      },
+      "do": {
+        "tell": "{review_brief}"
+      },
+      "tags": [
+        "start",
+        "review"
+      ]
+    },
+    {
+      "id": "block-root-traversal",
+      "pack": "universal",
+      "description": "Refuse broad find, ls, and grep calls that target the filesystem root, home, or parent directories.",
+      "when": {
+        "event": "tool_call",
+        "role": [
+          "chat",
+          "build",
+          "review"
+        ],
+        "tool": [
+          "find",
+          "ls",
+          "grep"
+        ],
+        "detector": "broad_traversal_blocked"
+      },
+      "do": {
+        "refuse": "Scope this lookup to a directory inside the repository."
+      },
+      "tags": [
+        "safety",
+        "chat-safe"
+      ]
+    },
+    {
+      "id": "edit-mismatch",
+      "pack": "universal",
+      "description": "Provide the current file excerpt when a native edit fails to match target text.",
+      "when": {
+        "event": "tool_result",
+        "role": [
+          "chat",
+          "build"
+        ],
+        "tool": [
+          "edit"
+        ],
+        "detector": "edit_did_not_match"
+      },
+      "do": {
+        "tell": "The edit target text did not match the file. Current excerpt:\n{current}"
+      },
+      "expect": {
+        "detector": "edit_succeeded",
+        "within_turns": 3
+      },
+      "limit": {
+        "cooldown_turns": 2
+      },
+      "tags": [
+        "recovery",
+        "edit",
+        "chat-safe"
+      ]
+    },
+    {
+      "id": "missing-path",
+      "pack": "universal",
+      "description": "Provide nearby directory entries when a tool call references a path that does not exist.",
+      "when": {
+        "event": "tool_result",
+        "role": [
+          "chat",
+          "build",
+          "review"
+        ],
+        "detector": "path_not_found"
+      },
+      "do": {
+        "tell": "That path does not exist. Nearby entries: {nearby}"
+      },
+      "expect": {
+        "detector": "path_found",
+        "within_turns": 3
+      },
+      "limit": {
+        "cooldown_turns": 2
+      },
+      "tags": [
+        "recovery",
+        "navigation",
+        "chat-safe"
+      ]
+    },
+    {
+      "id": "recover-truncated-write",
+      "pack": "universal",
+      "description": "Alert when a written file appears truncated or syntactically incomplete.",
+      "when": {
+        "event": "tool_result",
+        "role": [
+          "chat",
+          "build"
+        ],
+        "tool": [
+          "write"
+        ],
+        "detector": "file_incomplete"
+      },
+      "do": {
+        "tell": "{file} appears truncated or syntactically incomplete ({parse_error}). {repair}"
+      },
+      "expect": {
+        "detector": "file_parses",
+        "within_turns": 3
+      },
+      "limit": {
+        "cooldown_turns": 2
+      },
+      "tags": [
+        "recovery",
+        "write",
+        "chat-safe"
+      ]
+    },
+    {
+      "id": "offload-large-output",
+      "pack": "universal",
+      "description": "Offload oversized tool outputs outside the repository checkout while preserving errors and a concise pointer.",
+      "when": {
+        "event": "tool_result",
+        "role": [
+          "chat",
+          "build",
+          "review"
+        ],
+        "detector": "output_over",
+        "params": {
+          "kb": 16,
+          "lines": 300
+        }
+      },
+      "do": {
+        "change": "store_and_reference"
+      },
+      "tags": [
+        "context-hygiene",
+        "chat-safe"
+      ]
+    },
+    {
+      "id": "shell-output-compact",
+      "pack": "universal",
+      "description": "Compact moderately long shell outputs in place while preserving error lines and exit codes.",
+      "when": {
+        "event": "tool_result",
+        "role": [
+          "chat",
+          "build",
+          "review"
+        ],
+        "tool": [
+          "bash"
+        ],
+        "detector": "long_shell_output",
+        "params": {
+          "min_lines": 121,
+          "min_bytes": 8193
+        }
+      },
+      "do": {
+        "change": {
+          "transform": "compact_output",
+          "params": {
+            "max_lines": 120,
+            "max_bytes": 8192
+          }
+        }
+      },
+      "tags": [
+        "context-hygiene",
+        "shell",
+        "chat-safe"
+      ]
+    },
+    {
+      "id": "limit-root-search-time",
+      "pack": "universal",
+      "description": "Stop a search of the whole disk (`find /`) after 2 minutes when the model set no time limit, because some of these searches never finish.",
+      "when": {
+        "event": "tool_call",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "root_search_unlimited"
+      },
+      "do": {
+        "change": {
+          "transform": "limit_command_time",
+          "params": {
+            "seconds": 120
+          }
+        }
+      },
+      "tags": [
+        "shell"
+      ]
+    },
+    {
+      "id": "limit-test-time",
+      "pack": "universal",
+      "description": "Stop a test, lint, type-check or inline-script command after 10 minutes when the model set no time limit, so a hanging test cannot block the session.",
+      "when": {
+        "event": "tool_call",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "test_run_unlimited"
+      },
+      "do": {
+        "change": {
+          "transform": "limit_command_time",
+          "params": {
+            "seconds": 600
+          }
+        }
+      },
+      "tags": [
+        "verification",
+        "shell"
+      ]
+    },
+    {
+      "id": "limit-command-time",
+      "pack": "universal",
+      "description": "Stop any other command after 30 minutes when the model set no time limit. Database migrations and commands with a background process keep running.",
+      "when": {
+        "event": "tool_call",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "detector": "command_unlimited"
+      },
+      "do": {
+        "change": {
+          "transform": "limit_command_time",
+          "params": {
+            "seconds": 1800
+          }
+        }
+      },
+      "tags": [
+        "shell"
+      ]
+    },
+    {
+      "id": "use-edit-tools",
+      "pack": "universal",
+      "description": "Remind affordable workhorse models to prefer native edit and write tools over shell source rewrites.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "bash"
+        ],
+        "model": {
+          "exclude": [
+            "claude-opus-*",
+            "claude-sonnet-*",
+            "claude-fable-*",
+            "claude-mythos-*",
+            "gpt-5*",
+            "gpt-6*",
+            "gpt-*-latest",
+            "o3*",
+            "o4*",
+            "gemini-2.5-pro*",
+            "gemini-3*-pro*",
+            "gemini-pro-latest",
+            "gemini-*argon*",
+            "gemini-*carbon*",
+            "gemini-*neon*"
+          ]
+        },
+        "detector": "shell_rewrote_source"
+      },
+      "do": {
+        "tell": "Use the native edit or write tools instead of shell commands to modify source files."
+      },
+      "expect": {
+        "detector": "native_edit",
+        "within_turns": 5
+      },
+      "limit": {
+        "per_session": 2,
+        "cooldown_turns": 5
+      },
+      "tags": [
+        "habits",
+        "edit"
+      ]
+    },
+    {
+      "id": "batch-calls",
+      "pack": "universal",
+      "description": "Remind affordable workhorse models to batch independent tool calls after a streak of single-call turns.",
+      "when": {
+        "event": "tool_result",
+        "role": [
+          "build",
+          "review"
+        ],
+        "model": {
+          "exclude": [
+            "claude-opus-*",
+            "claude-sonnet-*",
+            "claude-fable-*",
+            "claude-mythos-*",
+            "gpt-5*",
+            "gpt-6*",
+            "gpt-*-latest",
+            "o3*",
+            "o4*",
+            "gemini-2.5-pro*",
+            "gemini-3*-pro*",
+            "gemini-pro-latest",
+            "gemini-*argon*",
+            "gemini-*carbon*",
+            "gemini-*neon*"
+          ]
+        },
+        "detector": "single_call_streak",
+        "params": {
+          "min": 4
+        }
+      },
+      "do": {
+        "tell": "Batch independent reads, searches, and checks into a single turn instead of issuing them one at a time."
+      },
+      "expect": {
+        "detector": "batched_turn",
+        "within_turns": 3
+      },
+      "limit": {
+        "per_session": 2,
+        "cooldown_turns": 6
+      },
+      "tags": [
+        "efficiency",
+        "habits"
+      ]
+    },
+    {
+      "id": "green-checkpoint",
+      "pack": "universal",
+      "description": "Guard against finishing with unresolved regressions in checks that passed earlier in the build session.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "detector": "tests_regressed_twice"
+      },
+      "do": {
+        "tell": "Checks that passed earlier in this session are now failing: {regressed}. Investigate the regression before continuing."
+      },
+      "expect": {
+        "detector": "tests_green"
+      },
+      "if_ignored": {
+        "refuse": "This check passed earlier, then failed, and has not recovered: {regressed_check}. Regressed: {regressed}. Fix the cause and rerun the check. If the failure is expected or the check cannot run, say why when you finish."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "verification",
+        "regression"
+      ]
+    },
+    {
+      "id": "diff-hygiene",
+      "pack": "universal",
+      "description": "Flag working-tree hygiene problems during build and require resolution before finishing.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "detector": "diff_unclean"
+      },
+      "do": {
+        "tell": "Clean up these working-tree hygiene issues before finishing: {problems}"
+      },
+      "expect": {
+        "detector": "diff_clean"
+      },
+      "if_ignored": {
+        "refuse": "Inspect the current diff and resolve the reported working-tree issues before finishing."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "hygiene",
+        "git"
+      ]
+    },
+    {
+      "id": "verify-after-edit",
+      "pack": "universal",
+      "enabled": false,
+      "description": "Refuse the first build finish when source files changed after the last command that could check them.",
+      "when": {
+        "event": "finish",
+        "role": "build",
+        "detector": "edits_unchecked"
+      },
+      "do": {
+        "refuse": "You changed source files and then ran nothing that checks them: {unchecked_files}. Run the most relevant check: tests, a type check, lint, a build or the program itself. If none applies, say why when you finish."
+      },
+      "expect": {
+        "detector": "executed"
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "verification"
+      ]
+    },
+    {
+      "id": "inspect-diff",
+      "pack": "universal",
+      "enabled": false,
+      "description": "Prompt affordable models to read their current diff after passing tests when substantial changes remain unread.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "model": {
+          "exclude": [
+            "claude-opus-*",
+            "claude-sonnet-*",
+            "claude-fable-*",
+            "claude-mythos-*",
+            "gpt-5*",
+            "gpt-6*",
+            "gpt-*-latest",
+            "o3*",
+            "o4*",
+            "gemini-2.5-pro*",
+            "gemini-3*-pro*",
+            "gemini-pro-latest",
+            "gemini-*argon*",
+            "gemini-*carbon*",
+            "gemini-*neon*"
+          ]
+        },
+        "detector": "tests_passed_diff_unread",
+        "params": {
+          "min_lines": 40
+        }
+      },
+      "do": {
+        "tell": "Tests passed, but your current diff has not been inspected. Review your diff against the task requirements before finishing."
+      },
+      "expect": {
+        "detector": "diff_read"
+      },
+      "if_ignored": {
+        "refuse": "Inspect your current diff against the task requirements before finishing.",
+        "blocks_review": false
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "verification",
+        "diff",
+        "habits"
+      ]
+    },
+    {
+      "id": "trace-callers",
+      "pack": "universal",
+      "description": "Prompt reviewers on affordable models to inspect callers, wrappers, and producers outside the diff.",
+      "when": {
+        "event": "tool_result",
+        "role": "review",
+        "model": {
+          "exclude": [
+            "claude-opus-*",
+            "claude-sonnet-*",
+            "claude-fable-*",
+            "claude-mythos-*",
+            "gpt-5*",
+            "gpt-6*",
+            "gpt-*-latest",
+            "o3*",
+            "o4*",
+            "gemini-2.5-pro*",
+            "gemini-3*-pro*",
+            "gemini-pro-latest",
+            "gemini-*argon*",
+            "gemini-*carbon*",
+            "gemini-*neon*"
+          ]
+        },
+        "detector": "calls_made",
+        "params": {
+          "min": 2
+        }
+      },
+      "do": {
+        "tell": "Inspect callers, wrappers, and producers outside the diff to verify interfaces and edge cases."
+      },
+      "expect": {
+        "detector": "read_outside_diff",
+        "within_turns": 10
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "review",
+        "habits"
+      ]
+    },
+    {
+      "id": "review-live-probe",
+      "pack": "universal",
+      "description": "Prompt reviewers on affordable models to execute a live probe or boundary check before submitting a verdict.",
+      "when": {
+        "event": "tool_result",
+        "role": "review",
+        "model": {
+          "exclude": [
+            "claude-opus-*",
+            "claude-sonnet-*",
+            "claude-fable-*",
+            "claude-mythos-*",
+            "gpt-5*",
+            "gpt-6*",
+            "gpt-*-latest",
+            "o3*",
+            "o4*",
+            "gemini-2.5-pro*",
+            "gemini-3*-pro*",
+            "gemini-pro-latest",
+            "gemini-*argon*",
+            "gemini-*carbon*",
+            "gemini-*neon*"
+          ]
+        },
+        "detector": "nothing_executed",
+        "params": {
+          "min": 4
+        }
+      },
+      "do": {
+        "tell": "Exercise the changed behavior directly with a live command or boundary probe before submitting a verdict."
+      },
+      "expect": {
+        "detector": "executed",
+        "within_turns": 10
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "review",
+        "verification",
+        "habits"
+      ]
+    },
+    {
+      "id": "triage-findings",
+      "pack": "universal",
+      "description": "Ask reviewers on affordable models to deduplicate and triage large sets of blocking findings.",
+      "when": {
+        "event": "finish",
+        "role": "review",
+        "verdict": "needs-fix",
+        "model": {
+          "exclude": [
+            "claude-opus-*",
+            "claude-sonnet-*",
+            "claude-fable-*",
+            "claude-mythos-*",
+            "gpt-5*",
+            "gpt-6*",
+            "gpt-*-latest",
+            "o3*",
+            "o4*",
+            "gemini-2.5-pro*",
+            "gemini-3*-pro*",
+            "gemini-pro-latest",
+            "gemini-*argon*",
+            "gemini-*carbon*",
+            "gemini-*neon*"
+          ]
+        },
+        "detector": "blocking_findings_over",
+        "params": {
+          "max": 3
+        }
+      },
+      "do": {
+        "refuse": "Deduplicate your findings and separate true blocking defects from minor points while keeping every distinct blocking defect."
+      },
+      "expect": {
+        "detector": "findings_reassessed"
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "review",
+        "triage",
+        "habits"
+      ]
+    },
+    {
+      "id": "trace-test-flaw",
+      "pack": "universal",
+      "description": "Require tracing production code when a rejection cites only test files.",
+      "when": {
+        "event": "finish",
+        "role": "review",
+        "verdict": "needs-fix",
+        "model": {
+          "exclude": [
+            "claude-opus-*",
+            "claude-sonnet-*",
+            "claude-fable-*",
+            "claude-mythos-*",
+            "gpt-5*",
+            "gpt-6*",
+            "gpt-*-latest",
+            "o3*",
+            "o4*",
+            "gemini-2.5-pro*",
+            "gemini-3*-pro*",
+            "gemini-pro-latest",
+            "gemini-*argon*",
+            "gemini-*carbon*",
+            "gemini-*neon*"
+          ]
+        },
+        "detector": "only_test_findings"
+      },
+      "do": {
+        "refuse": "Your findings only cite test files. Trace the production code those tests cover before submitting a rejection."
+      },
+      "expect": {
+        "detector": "verdict_resubmitted"
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "review",
+        "habits"
+      ]
+    },
+    {
+      "id": "escalate-advisory",
+      "pack": "universal",
+      "description": "Refuse a passing review verdict when a substantive defect is downgraded to advisory.",
+      "when": {
+        "event": "finish",
+        "role": "review",
+        "verdict": "pass",
+        "detector": "defect_marked_advisory"
+      },
+      "do": {
+        "refuse": "A defect is marked advisory while approving. Either promote it to a blocking finding or explain why it does not violate the requirements."
+      },
+      "expect": {
+        "detector": "verdict_resubmitted"
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "review",
+        "truthfulness"
+      ]
+    },
+    {
+      "id": "fresh-self-review",
+      "pack": "universal",
+      "description": "Run a gated, isolated same-model self-review on build finish for affordable models when the current diff has not been reviewed.",
+      "when": {
+        "event": "finish",
+        "role": "build",
+        "model": {
+          "exclude": [
+            "claude-opus-*",
+            "claude-sonnet-*",
+            "claude-fable-*",
+            "claude-mythos-*",
+            "gpt-5*",
+            "gpt-6*",
+            "gpt-*-latest",
+            "o3*",
+            "o4*",
+            "gemini-2.5-pro*",
+            "gemini-3*-pro*",
+            "gemini-pro-latest",
+            "gemini-*argon*",
+            "gemini-*carbon*",
+            "gemini-*neon*"
+          ]
+        },
+        "detector": "diff_not_reviewed"
+      },
+      "do": {
+        "review": "{review_brief}"
+      },
+      "expect": {
+        "detector": "findings_resolved"
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "review",
+        "build-gate"
+      ]
+    }
+  ]
+}

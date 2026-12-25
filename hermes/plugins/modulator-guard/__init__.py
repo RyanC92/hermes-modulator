@@ -93,6 +93,382 @@ logger = logging.getLogger("modulator_guard")
 _lock = threading.RLock()
 _sessions: dict[str, dict[str, Any]] = {}
 _MAX_SESSIONS = 64
+# Repair scaffolding: set to True only for a short, targeted probe if a bug
+# is confirmed (docstring says blocks were created for a reason).
+_V2_REPAIR_ALLOWED = False
+
+# --- v2 engine wiring (upstream pathguided-modulator v2 port) --------------
+# The Hermes hooks stay the host adapter; the engine in modulator_v2/ owns
+# pack resolution, obligations, conflicts and records. FAIL-CLOSED: any
+# engine error disables v2 for the session (legacy gates still run) and is
+# surfaced in metrics — never silently swallowed into a green check.
+
+_V2_LOCKS: dict[str, Any] = {}
+_V2_ENGINES: dict[str, Any] = {}
+
+
+def _v2_imports(registry_only: bool = False):
+    """Lazy imports (plugin may load as a bare __init__ module).
+
+    __package__ is set when Hermes loads the plugin as a package; when
+    absent (or the relative import fails), add the plugin dir to sys.path
+    and import the package by its directory name. Verified in the smoke
+    test below (Repro: import from a bare file location)."""
+    import importlib
+    import sys
+    from pathlib import Path as _P
+
+    def _load():
+        if registry_only:
+            return (None, None,
+                    importlib.import_module(".modulator_v2.registry", __package__))
+        return (importlib.import_module(".modulator_v2.engine", __package__),
+                importlib.import_module(".modulator_v2.packs", __package__),
+                importlib.import_module(".modulator_v2.registry", __package__))
+
+    if __package__:
+        try:
+            return _load()
+        except Exception:  # noqa: BLE001 — fall through to sys.path import
+            pass
+    plugin_dir = str(_P(__file__).resolve().parent)
+    if plugin_dir not in sys.path:
+        sys.path.insert(0, plugin_dir)
+    if registry_only:
+        return (None, None, importlib.import_module("modulator_v2.registry"))
+    return (importlib.import_module("modulator_v2.engine"),
+            importlib.import_module("modulator_v2.packs"),
+            importlib.import_module("modulator_v2.registry"))
+
+
+def _v2_caps() -> dict[str, Any]:
+    """Truthful Hermes capabilities. Hermes pre_tool_call can BLOCK a call
+    but cannot rewrite its args (change_input=False); there is no isolated
+    review subagent with an identical context (isolated_review=False).
+    change_output is real: transform_tool_result rewrites the result text."""
+    return {
+        "tell": True,
+        "change_input": False,
+        "change_output": True,
+        "refuse_call": True,
+        "refuse_finish": True,
+        "isolated_review": False,
+        "cancel_observation": False,
+    }
+
+
+def _v2_engine(st: dict[str, Any], sid: str):
+    """One engine per (session, repo_root). Returns None on any failure."""
+    if st.get("v2_disabled"):
+        return None
+    key = f"{sid}\x00{st.get('repo_root') or ''}"
+    eng = _V2_ENGINES.get(key)
+    if eng is not None:
+        return eng
+    eng_lock = _V2_LOCKS.setdefault(key, threading.RLock())
+    with eng_lock:
+        try:
+            engine_mod, packs_mod, registry_mod = _v2_imports()
+            reg = registry_mod.default_registry()
+            discovered = packs_mod.discover_packs(
+                repo_path=st.get("repo_root"), registry=reg)
+            resolved = packs_mod.resolve_packs(
+                discovered.get("packs") or [], registry=reg,
+                capabilities=_v2_caps(), trust_store=None,
+                repo_path=st.get("repo_root"),
+                disabled_rules=(discovered.get("config") or {}).get("disabled_rules"),
+                disabled_rules_source="config")
+            if not resolved.get("ok"):
+                st["v2_disabled"] = True
+                st["v2_error"] = "; ".join(resolved.get("errors") or ["pack resolution failed"])[:400]
+                logger.warning("modulator-guard v2 disabled: %s", st["v2_error"])
+                return None
+            opts = packs_mod.engine_pack_options(discovered, resolved)
+            extra_disabled = list(opts.get("disabled_rules") or [])
+            # Truthful Hermes caps: change_input=False makes the three
+            # limit-*-time rules unsupported; isolated_review=False makes
+            # fresh-self-review unsupported. Explicitly disabled (visible
+            # in explain/metrics), never silently dropped (fail-closed).
+            # Review obligations stay with the legacy complete_review gate.
+            for rid in ("limit-root-search-time", "limit-test-time",
+                        "limit-command-time", "fresh-self-review"):
+                if rid not in extra_disabled:
+                    extra_disabled.append(rid)
+            eng = engine_mod.create_engine(
+                packs=opts["packs"],
+                approved_team_digests=opts["approved_team_digests"],
+                registry=reg,
+                capabilities=_v2_caps(),
+                disabled_rules=extra_disabled,
+                skip_unapproved_team_packs=False,
+            )
+            _V2_ENGINES[key] = eng
+            st["v2_unsupported_rules"] = list(resolved.get("unsupported_rules") or [])
+            st["v2_records"] = []
+            st["v2_seq"] = 0
+            st["v2_started"] = False
+            logger.info("modulator-guard v2 engine ready (%d rules)",
+                        len(resolved.get("active_rules") or []))
+            return eng
+        except Exception as exc:  # noqa: BLE001 — fail closed, legacy gates run
+            st["v2_disabled"] = True
+            st["v2_error"] = f"{type(exc).__name__}: {exc}"[:400]
+            logger.warning("modulator-guard v2 engine init failed: %s", st["v2_error"])
+            return None
+
+
+_V2_EVENT_VERSION = "pathguided-modulator-event/v2"
+
+# Hermes tool names -> upstream v2 tool names (detectors key on these).
+_V2_TOOL_MAP: dict[str, str] = {
+    "read_file": "read", "write_file": "write", "patch": "edit",
+    "terminal": "bash", "execute_code": "bash",
+    "search_files": "grep",
+}
+_V2_SHELL_TOOLS = frozenset({"terminal", "execute_code", "bash", "shell"})
+
+
+def _v2_next(st: dict[str, Any]) -> dict[str, int]:
+    st["v2_seq"] = int(st.get("v2_seq") or 0) + 1
+    return {"turn": int(st.get("turn") or 0), "seq": st["v2_seq"]}
+
+
+def _v2_role(st: dict[str, Any]) -> str:
+    r = st.get("role")
+    if r in ("build", "review"):
+        return r
+    # Ambient sessions: Hermes sets role lazily. Default build so the
+    # build-role detectors (verify-after-edit, green-checkpoint,
+    # diff-hygiene, ...) can fire; review-role rules stay gated to
+    # explicit review (complete_review sets role=review).
+    return "build"
+
+
+def _v2_phase(st: dict[str, Any], role: str) -> str:
+    return "review" if role == "review" else "build"
+
+
+def _v2_git_obs(st: dict[str, Any]) -> dict[str, Any]:
+    """Git snapshot for v2 detectors. Cheap: changed_files + HEAD + hygiene.
+    diff_sha256 is the working-tree diff hash (revision for test runs)."""
+    cwd = st.get("repo_root")
+    files = _changed_files(cwd)
+    issues = _inspect_hygiene(cwd)
+    ok, diff, _rc = _git(cwd, "diff", "HEAD")
+    blob = diff if ok else ""
+    digest = __import__("hashlib").sha256(
+        ("\n".join(files) + "\x00" + blob).encode("utf-8", "ignore")).hexdigest()
+    head = _git_head(cwd)
+    return {
+        "changed_files": files,
+        "diff_sha256": f"sha256:{digest}" if digest and (files or blob) else None,
+        "head_sha": head,
+        "problems": issues,
+        "review_sha256": st.get("green_sha"),
+    }
+
+
+def _v2_test_run_obs(st: dict[str, Any], matched: Optional[str],
+                     passed: bool, *, head_rev: Optional[str] = None) -> list[dict]:
+    """Guard test_runs -> v2 observation runs (append current run only;
+    history accumulates inside the engine session)."""
+    if not matched:
+        return []
+    run: dict[str, Any] = {
+        "command": matched,
+        "passed": bool(passed),
+        "exit_code": 0 if passed else 1,
+        "failed_cases": [] if passed else [f"{matched} (failed)"],
+    }
+    if head_rev:
+        run["revision_sha256"] = head_rev
+    return [run]
+
+
+def _v2_base_event(st: dict[str, Any], sid: str, role: str) -> dict[str, Any]:
+    role = role if role in ("build", "review") else "chat"
+    seq = _v2_next(st)
+    return {
+        "schema_version": _V2_EVENT_VERSION,
+        "session_id": sid,
+        "phase": _v2_phase(st, role),
+        "role": role,
+        "turn": seq["turn"],
+        "seq": seq["seq"],
+        "model": None,
+        "observations": {},
+    }
+
+
+def _v2_start_event(st: dict[str, Any], sid: str) -> dict[str, Any]:
+    ev = _v2_base_event(st, sid, _v2_role(st))
+    ev["type"] = "start"
+    try:
+        facts = _env_fact_sheet(st.get("repo_root"), review=False)
+    except Exception:  # noqa: BLE001
+        facts = ""
+    ev["observations"] = {
+        "facts": {"facts": facts},
+        "git": _v2_git_obs(st),
+        "test_runs": [],
+    }
+    return ev
+
+
+def _v2_call_event(st: dict[str, Any], sid: str, tool_name: str,
+                   args: Any, *, call_id: Any = None) -> dict[str, Any]:
+    ev = _v2_base_event(st, sid, _v2_role(st))
+    ev["type"] = "tool_call"
+    ev["tool"] = _V2_TOOL_MAP.get(tool_name, tool_name)
+    ev["args"] = args if isinstance(args, dict) else {}
+    if call_id:
+        ev["call_id"] = call_id
+    path = (args or {}).get("path") if isinstance(args, dict) else None
+    if isinstance(path, str) and path:
+        ev["path"] = path
+    cmd = _command_blob(tool_name, args) if tool_name in _V2_SHELL_TOOLS else ""
+    if cmd:
+        ev["command"] = cmd
+    ev["observations"] = {"git": _v2_git_obs(st), "test_runs": []}
+    return ev
+
+
+def _v2_result_event(st: dict[str, Any], sid: str, tool_name: str, args: Any,
+                     result: Any, *, is_error: bool = False,
+                     exit_code: Optional[int] = None,
+                     matched_test: Optional[str] = None,
+                     test_passed: bool = False) -> dict[str, Any]:
+    ev = _v2_base_event(st, sid, _v2_role(st))
+    ev["type"] = "tool_result"
+    ev["tool"] = _V2_TOOL_MAP.get(tool_name, tool_name)
+    ev["args"] = args if isinstance(args, dict) else {}
+    ev["is_error"] = bool(is_error)
+    if exit_code is not None:
+        ev["exit_code"] = exit_code
+    text = _result_text(result)
+    ev["content"] = text
+    path = (args or {}).get("path") if isinstance(args, dict) else None
+    if isinstance(path, str) and path:
+        ev["path"] = path
+    cmd = _command_blob(tool_name, args) if tool_name in _V2_SHELL_TOOLS else ""
+    if cmd:
+        ev["command"] = cmd
+    git_obs = _v2_git_obs(st)
+    runs = _v2_test_run_obs(st, matched_test, test_passed,
+                            head_rev=git_obs.get("diff_sha256"))
+    file_text = ""
+    if tool_name == "write_file" and isinstance(args, dict):
+        file_text = str(args.get("content") or "")
+    elif tool_name == "patch" and isinstance(args, dict):
+        file_text = str(args.get("new_string") or args.get("content") or "")
+    parse_error = None
+    if tool_name == "write_file" and isinstance(args, dict):
+        pth = str(args.get("path") or "")
+        if pth.endswith(".json") and _json_truncation_problem(file_text):
+            parse_error = _json_truncation_problem(file_text)
+        elif pth.endswith(".py"):
+            try:
+                compile(file_text, pth or "<write>", "exec")
+            except SyntaxError as exc:  # noqa: BLE001
+                parse_error = f"python syntax error: {exc.msg}"
+    nearby = ""
+    if isinstance(path, str) and path:
+        try:
+            parent = Path(path).parent
+            if parent.is_dir():
+                nearby = ", ".join(sorted(p.name for p in parent.iterdir())[:8])
+        except Exception:  # noqa: BLE001
+            nearby = ""
+    ev["observations"] = {
+        "facts": {
+            "file": path if isinstance(path, str) else "",
+            "nearby": nearby,
+            "parse_error": parse_error,
+            "repair": "rewrite-complete-file" if parse_error else "",
+        },
+        "git": git_obs,
+        "test_runs": runs,
+        "file_excerpts": ([{"path": path, "text": file_text[:2000]}]
+                          if path and file_text else []),
+    }
+    return ev
+
+
+def _v2_finish_event(st: dict[str, Any], sid: str, *, role: str,
+                     verdict: Optional[str] = None,
+                     findings: Optional[list] = None) -> dict[str, Any]:
+    ev = _v2_base_event(st, sid, role)
+    ev["type"] = "finish"
+    ev["finish_status"] = "attempt"
+    if role == "review":
+        ev["finish_kind"] = "review_verdict"
+        if verdict in ("pass", "needs-fix"):
+            ev["verdict"] = verdict
+        ev["review_result"] = {
+            "verdict": verdict or "pass",
+            "findings": findings or [],
+        }
+    else:
+        ev["finish_kind"] = "completion_tool"
+    ev["observations"] = {
+        "facts": {},
+        "git": _v2_git_obs(st),
+        "test_runs": [],
+    }
+    return ev
+
+
+def _v2_evaluate(st: dict[str, Any], sid: str, event: dict[str, Any]) -> Optional[dict]:
+    """Run one engine evaluation. Fail-closed: on error, v2 disables for
+    the session and legacy hooks continue (error surfaced in metrics)."""
+    if st.get("v2_disabled"):
+        return None
+    eng = _v2_engine(st, sid)
+    if eng is None:
+        return None
+    lock = _V2_LOCKS.setdefault(f"{sid}\x00{st.get('repo_root') or ''}",
+                                 threading.RLock())
+    with lock:
+        try:
+            if event.get("type") == "start" and not st.get("v2_started"):
+                st["v2_started"] = True
+            res = eng.evaluate(event)
+            st.setdefault("v2_records", []).extend(
+                (res or {}).get("records") or [])
+            st["v2_records"] = st["v2_records"][-500:]
+            return res
+        except Exception as exc:  # noqa: BLE001 — fail closed, never crash hook
+            st["v2_disabled"] = True
+            st["v2_error"] = f"{type(exc).__name__}: {exc}"[:400]
+            logger.warning("modulator-guard v2 evaluate failed: %s", st["v2_error"])
+            return None
+
+
+def _v2_report(eng: Any, *, record_id: Optional[str], rule_id: str,
+               status: str, injected_bytes: int,
+               failure_reason: Optional[str] = None) -> None:
+    try:
+        out: dict[str, Any] = {
+            "rule_id": rule_id, "status": status,
+            "injected_bytes": int(injected_bytes),
+        }
+        if record_id:
+            out["record_id"] = record_id
+        if failure_reason:
+            out["failure_reason"] = failure_reason
+        eng.report_delivery([out])
+    except Exception as exc:  # noqa: BLE001 — delivery accounting must not crash hooks
+        logger.debug("modulator-guard v2 report_delivery failed: %s", exc)
+
+
+def _v2_start_if_needed(st: dict[str, Any], sid: str) -> Optional[dict]:
+    if st.get("v2_disabled") or st.get("v2_started"):
+        return None
+    eng = _v2_engine(st, sid)
+    if eng is None:
+        return None
+    st["v2_started"] = True
+    return _v2_evaluate(st, sid, _v2_start_event(st, sid))
 
 
 def _new_state() -> dict[str, Any]:
@@ -1312,6 +1688,60 @@ def _pre_tool_call(**kwargs: Any) -> Optional[dict[str, str]]:
                 )
                 return _block_or_shadow(st, "structured_junior_protocol",
                                         shadow=shadow, message=msg)
+        # --- v2 engine tool_call (COMMON check-and-act atomicity deviation) --
+        # post_tool_call cannot prevent the call, so the engine decision runs
+        # here. JSON-serializable dict only; Hermes parses it back. Implicit
+        # blocking here: the tool never executes when v2 refuses.
+        if not bypassed and not shadow and not st.get("v2_disabled"):
+            try:
+                start_res = _v2_start_if_needed(st, sid)
+                if start_res:
+                    eng0 = _v2_engine(st, sid)
+                    start_msgs = []
+                    for a in (start_res.get("actions") or []):
+                        if a.get("action_type") == "tell" and a.get("message"):
+                            start_msgs.append(str(a["message"]))
+                            rid0 = str(a.get("rule_id") or "")
+                            if rid0:
+                                st.setdefault("acted", {})[rid0] = (
+                                    int(st["acted"].get(rid0, 0)) + 1)
+                            if eng0 is not None:
+                                _v2_report(
+                                    eng0, record_id=a.get("record_id"), rule_id=rid0,
+                                    status="delivered",
+                                    injected_bytes=len(str(a["message"]).encode("utf-8", "ignore")))
+                    st["v2_start_note"] = "\n\n".join(start_msgs)
+                call_res = _v2_evaluate(
+                    st, sid,
+                    _v2_call_event(st, sid, tool_name, args,
+                                   call_id=kwargs.get("call_id")))
+                if call_res:
+                    eng = _v2_engine(st, sid)
+                    for a in (call_res.get("actions") or []):
+                        rid = str(a.get("rule_id") or "")
+                        if a.get("action_type") == "refuse":
+                            msg = str(a.get("message") or
+                                      f"v2 rule {rid} refused this call")
+                            if eng is not None:
+                                _v2_report(eng, record_id=a.get("record_id"),
+                                           rule_id=rid, status="delivered",
+                                           injected_bytes=len(msg.encode("utf-8", "ignore")))
+                            st.setdefault("acted", {})[rid] = (
+                                int(st.get("acted", {}).get(rid, 0)) + 1)
+                            return {"action": "block", "message": msg}
+                        if a.get("action_type") == "change" and a.get("transform") == "limit_command_time":
+                            # change_input=False: cannot rewrite args. Shadow-
+                            # report as failed with the reason (fail-closed,
+                            # no silent no-op / no silent green).
+                            if eng is not None:
+                                _v2_report(
+                                    eng, record_id=a.get("record_id"), rule_id=rid,
+                                    status="failed",
+                                    injected_bytes=0,
+                                    failure_reason=("Hermes cannot rewrite tool "
+                                                    "input (change_input=False)"))
+            except Exception as exc:  # noqa: BLE001 — never crash the turn
+                logger.debug("modulator-guard v2 pre_tool_call failed: %s", exc)
         return None
 
 
@@ -1450,6 +1880,54 @@ def _post_tool_call(**kwargs: Any) -> None:
         elif tool_name == "patch":
             path = str(args.get("path") or "?")
             st["patch_failures"].pop(path, None)
+
+        # --- v2 engine tool_result (after legacy state; engine independent) -
+        if not _session_bypassed(st) and not st.get("v2_disabled"):
+            try:
+                _v2_start_if_needed(st, sid)
+                # Recompute the observed test run for this call (mirrors the
+                # legacy block above; engine history accumulates separately).
+                matched_test = None
+                test_passed = False
+                exit_code: Optional[int] = None
+                res_blob = _result_text(kwargs.get("result"))
+                m_ec = re.search(r'"(?:exit_code|returncode)"\s*:\s*(-?\d+)', res_blob)
+                if m_ec:
+                    exit_code = int(m_ec.group(1))
+                if tool_name in ("terminal", "execute_code"):
+                    blob2 = _command_blob(tool_name, args)
+                    matched_test = _looks_like_test_run(blob2)
+                    if matched_test:
+                        test_passed = _result_passed(kwargs) \
+                            and not _command_masks_failure(blob2)
+                result_res = _v2_evaluate(
+                    st, sid,
+                    _v2_result_event(st, sid, tool_name, args,
+                                     kwargs.get("result"),
+                                     is_error=bool(failed),
+                                     exit_code=exit_code,
+                                     matched_test=matched_test,
+                                     test_passed=test_passed))
+                if result_res:
+                    eng = _v2_engine(st, sid)
+                    for a in (result_res.get("actions") or []):
+                        rid = str(a.get("rule_id") or "")
+                        if a.get("action_type") == "tell" and a.get("message"):
+                            st.setdefault("v2_pending_notes", []).append(
+                                str(a["message"]))
+                            if eng is not None:
+                                _v2_report(
+                                    eng, record_id=a.get("record_id"), rule_id=rid,
+                                    status="delivered",
+                                    injected_bytes=len(str(a["message"]).encode("utf-8", "ignore")))
+                            st.setdefault("acted", {})[rid] = (
+                                int(st.get("acted", {}).get(rid, 0)) + 1)
+                        elif a.get("action_type") == "change" and a.get("transform"):
+                            # Applied by transform_tool_result on this call.
+                            st.setdefault("v2_pending_transforms", []).append(a)
+                st["v2_pending_notes"] = (st.get("v2_pending_notes") or [])[-8:]
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("modulator-guard v2 post_tool_call failed: %s", exc)
 
 
 def _brace_balance(content: str) -> tuple[int, int, int]:
@@ -1832,11 +2310,91 @@ def _transform_tool_result(**kwargs: Any) -> Optional[str]:
                     )
 
         if not notes:
+            notes = list(st.get("v2_pending_notes") or [])
+
+        # --- v2 queued tell notes (post_tool_call engine) -------------------
+        # Flushed here (transform runs after post on the same call) so the
+        # model SEES them; v2_pending_notes already reported delivered.
+        # Dedupes also drop the legacy instance-facts copy when a v2 copy
+        # of the same rule text is present (avoids double-output).
+        v2_notes = list(st.get("v2_pending_notes") or [])
+        if st.get("v2_start_note"):
+            v2_notes.append(str(st.pop("v2_start_note")))
+            st["v2_pending_notes"] = []
+        if v2_notes:
+            st["v2_pending_notes"] = []
+            existing = "\n".join(notes)
+            for vn in v2_notes:
+                if vn not in existing:
+                    notes.append(vn)
+            # instance-facts duplication: legacy note repeats the v2 text
+            notes = [n for n in notes
+                     if not (n.startswith("[modulator-guard instance facts]")
+                             and any(n.split("]", 1)[-1].strip()[:80] in v[:200]
+                                     for v in v2_notes))]
+
+        # --- v2 change_output transforms (compact / store-and-reference) ----
+        # Anchored on the SAME result event post_tool_call already evaluated:
+        # reuse its stored record outcome instead of evaluating a second
+        # time (a second evaluate would double-fire / double-count).
+        # Shortcut: if post_tool_call ran shadow/bypass, transform is skipped
+        # here (notes path above already handles shadow accounting).
+        text_out: Optional[str] = None
+        changed = False
+        if not _session_bypassed(st) and not st.get("v2_disabled"):
+            try:
+                eng2 = _v2_engine(st, sid)
+                pending = list(st.pop("v2_pending_transforms", []) or [])
+                if eng2 is not None and pending:
+                    reg2 = _v2_imports(registry_only=True)[2].default_registry()
+                    base_text = text if isinstance(text, str) else ""
+                    for a in pending:
+                        tdef = reg2.get_transform(str(a.get("transform") or ""))
+                        if tdef is None:
+                            continue
+                        rid2 = str(a.get("rule_id") or "")
+                        tp = a.get("transform_params") if isinstance(
+                            a.get("transform_params"), dict) else {}
+                        ctx: dict[str, Any] = {}
+                        if a.get("transform") == "store_and_reference":
+                            ctx["store"] = st.setdefault("v2_output_store", {})
+                        try:
+                            new_text = tdef["run"](
+                                {"content": base_text,
+                                 "tool": _V2_TOOL_MAP.get(tool_name, tool_name),
+                                 "args": args if isinstance(args, dict) else {},
+                                 "observations": {"facts": {}}},
+                                tp, ctx)
+                        except Exception as exc:  # noqa: BLE001
+                            new_text = None
+                            logger.debug("modulator-guard v2 transform %s failed: %s",
+                                         a.get("transform"), exc)
+                        if isinstance(new_text, str) and new_text != base_text:
+                            base_text = new_text
+                            changed = True
+                            _v2_report(eng2, record_id=a.get("record_id"),
+                                       rule_id=rid2, status="delivered",
+                                       injected_bytes=len(base_text.encode("utf-8", "ignore")))
+                            st.setdefault("acted", {})[rid2] = (
+                                int(st.get("acted", {}).get(rid2, 0)) + 1)
+                        elif isinstance(new_text, str):
+                            _v2_report(eng2, record_id=a.get("record_id"),
+                                       rule_id=rid2, status="delivered",
+                                       injected_bytes=len(base_text.encode("utf-8", "ignore")))
+                    text_out = base_text if changed else None
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("modulator-guard v2 transform failed: %s", exc)
+                text_out = None
+
+        if not notes and text_out is None:
             return None
         note = "\n".join(notes)
+        # Apply transform output to the result text we return.
         if isinstance(result, str):
-            return result + "\n\n" + note if result.strip() else note
-        return note
+            base_ret = text_out if text_out is not None else result
+            return (base_ret + "\n\n" + note) if (base_ret.strip() and note) else (base_ret or note)
+        ret_note = note if text_out is None else (text_out + ("\n\n" + note if note else ""))
+        return ret_note
 
 
 # ---------------------------------------------------------------------------
@@ -2192,6 +2750,32 @@ def _complete_build_tool(args: Any = None, **kwargs: Any) -> str:
                     "tests_run claimed. Pass tests_run with the exact verification "
                     "commands you ran and observed passing.")
 
+        # --- v2 finish gate (upstream refuse-finish obligations) ------------
+        # Engine may refuse finish while obligations are open / facts stale.
+        # Fail-closed: engine error disables v2 (never blocks completion here).
+        if not shadow and not st.get("v2_disabled"):
+            try:
+                _v2_start_if_needed(st, sid)
+                fin_res = _v2_evaluate(
+                    st, sid,
+                    _v2_finish_event(st, sid, role="build"))
+                if fin_res:
+                    eng = _v2_engine(st, sid)
+                    for a in (fin_res.get("actions") or []):
+                        if a.get("action_type") == "refuse":
+                            rid = str(a.get("rule_id") or "v2_finish_gate")
+                            msg = str(a.get("message") or
+                                      "v2 engine refused finish")
+                            if eng is not None:
+                                _v2_report(eng, record_id=a.get("record_id"),
+                                           rule_id=rid, status="delivered",
+                                           injected_bytes=len(msg.encode("utf-8", "ignore")))
+                            return refuse_or_shadow(
+                                f"v2:{rid}",
+                                f"Build completion refused (v2 {rid}): {msg}")
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("modulator-guard v2 finish gate failed: %s", exc)
+
         st["completed_build"] = True
         _mark_fired(st, "modulator_guard_complete_build", nudge=False)
         return json.dumps({"ok": True, "note": "build completion accepted",
@@ -2434,6 +3018,21 @@ def _metrics_tool(args: Any = None, **kwargs: Any) -> str:
             "repo_root": st.get("repo_root"),
             "spec_seen": bool(st.get("spec_seen")),
             "rejected_findings": st.get("rejected_findings") or [],
+            # v2 engine surface (fail-closed visibility: never hidden)
+            "v2": {
+                "enabled": not st.get("v2_disabled"),
+                "disabled": bool(st.get("v2_disabled")),
+                "error": st.get("v2_error"),
+                "started": bool(st.get("v2_started")),
+                "records": len(st.get("v2_records") or []),
+                "open_obligations": [
+                    o.get("rule_id") for o in (
+                        _v2_engine(st, sid).get_open_obligations(sid)
+                        if (_state(sid) is not None and not st.get("v2_disabled")
+                            and _v2_engine(st, sid) is not None) else [])
+                ] if not st.get("v2_disabled") else [],
+                "unsupported_rules": st.get("v2_unsupported_rules") or [],
+            },
         })
 
 

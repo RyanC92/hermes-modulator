@@ -1,0 +1,82 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-rust",
+  "layer": "stack",
+  "version": "1.0.0",
+  "owner": "pathguided",
+  "digest": "sha256:0f145c93b717f416778765a0116df3cf9ccdc30bfc116b62871f6206ec2624be",
+  "description": "Conservative stack pack for Rust projects that use Cargo.",
+  "rules": [
+    {
+      "id": "rust-check-before-finish",
+      "pack": "stack",
+      "description": "Require a passing Cargo check, build or test run on the current code after a Rust edit.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "detector": "files_edited",
+        "params": {
+          "globs": [
+            "**/*.rs",
+            "**/Cargo.toml"
+          ],
+          "exclude_globs": [
+            "**/target/**",
+            "**/vendor/**"
+          ]
+        }
+      },
+      "do": {
+        "tell": "Rust code or a Cargo manifest changed. Before finishing, run `cargo test` for the whole workspace, or `cargo check --all-targets` if the tests cannot run here."
+      },
+      "expect": {
+        "detector": "command_passed_for_head",
+        "params": {
+          "command_patterns": [
+            "cargo test",
+            "cargo test *",
+            "cargo check",
+            "cargo check *",
+            "cargo clippy",
+            "cargo clippy *",
+            "cargo build",
+            "cargo build *",
+            "cargo nextest run",
+            "cargo nextest run *",
+            "make test"
+          ],
+          "exclude_command_patterns": [
+            "* -p*",
+            "* --package*",
+            "* --exclude*",
+            "* --manifest-path*",
+            "* --lib*",
+            "* --bin*",
+            "* --example*",
+            "* --test *",
+            "* --test=*",
+            "* --bench*",
+            "* --doc*",
+            "* --list*",
+            "* -h"
+          ],
+          "project_files": [
+            "Cargo.lock"
+          ]
+        },
+        "within_turns": 10
+      },
+      "if_ignored": {
+        "refuse": "The current Rust code has no passing check. In the folder with `Cargo.lock`, run `cargo test`, or `cargo check --all-targets` if the tests cannot run here. Check the whole workspace, without a pipe, and fix what your changes broke."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "rust",
+        "cargo",
+        "verification"
+      ]
+    }
+  ]
+}
