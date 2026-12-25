@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import logging
 import re
 from typing import Any, Callable, Optional
 
@@ -19,6 +20,8 @@ from .state import (
     has_interrupting_reason, is_superseded, merge_trace_incomplete_reasons,
 )
 from .validators import validate_record
+
+logger = logging.getLogger(__name__)
 
 
 def _split_shell(command: str) -> list[tuple[str, Optional[str], int, int]]:
@@ -412,9 +415,13 @@ def evaluate_obligations_for_event(*, session: dict, obligations_map: dict,
                 origin=None, open_origins=open_origins_of(rule, obligations_map))
             try:
                 outcome_raw = detector["run"](event, state, when.get("params"))
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 # Keep the trigger deferred (detector fault must not silently
-                # drop the finish recheck); the obligation stays open.
+                # drop the finish recheck); the obligation stays open, and
+                # the fault is observable in the module log.
+                logger.warning(
+                    "deferred detector %r raised on finish recheck: %s",
+                    when.get("detector"), exc)
                 continue
             result = parse_detector_outcome(outcome_raw)
             if result["unknown"]:
