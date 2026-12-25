@@ -5,6 +5,31 @@ All notable changes to `@pathguided/pi-modulator` (and the Hermes fork) will be 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [hermes 0.4.0] - 2026-12-24
+
+Daily upstream realign to `74b51ce` (68 commits since fork base `d31263d` reviewed; full list in the commit history `d31263d..74b51ce`).
+
+### Ported from upstream
+- **Test-run wrappers + pipes (`2ee0ff4`)**: `timeout`/`gtimeout`/`time` prefixes unwrap for certify/verification matching (`timeout 60 npm test` certifies `npm test`); unknown options fail closed. `||`, `;`, `|` masking unchanged — a wrapped pipe is still rejected.
+- **Test-summary reading ideas** (`2ee0ff4`, `349b830`, `c412ac6`): recorded as deferred — Hermes `_result_passed` is exit-code-first and never reads summaries, so per-case regression matching (`testCaseName`) and lint-total handling have no Hermes surface today. Question: should a passing exit code with a FAILED summary line ever override?
+- **Truncated JSON writes (`73bd359`)**: `.json` writes are parse-checked; files complete apart from jsonc extras (comments, trailing commas, BOM) are not flagged; unterminated block comments are reported.
+- **Matrix/certify validation (`926cb2d`)**: single-string `edge_or_fault_cases` normalizes to a list; `status: pass|passed` normalizes to `verified`; non-string `req_id` rejected with the expected shape. (Error-surface parity only — Hermes already enforced submission, unlike upstream v1.)
+- **Builder may dispute findings (`2fa7b60`)**: `modulator_guard_complete_build.rejected_findings` validated (list, ≤20 entries, exactly one of `requirement`/`evidence`, `path:line:` shape required for evidence) and recorded; exposed via metrics for user verification. Does not gate acceptance.
+- **Build skill text (`926cb2d`, `2fa7b60`, `c9fd74f`)**: full `git diff HEAD` before finishing, certification-coverage rule, invalid-matrix correction loop, `rejected_findings` procedure.
+- Guard tests 35/35.
+- Reviews: first round both models **needs-fix** (infinite loop in `_strip_time_wrappers` on `timeout --kill-after 5`; `--help` fail-open in test-run recognition; lax `rejected_findings`). All three fixed and re-verified pass by both models; Beam's `gtimeout` recording gap also fixed. Residual fail-closed gap: spaced `-k 5`/`-s KILL` do not unwrap (attached forms do) — false refusals only, never false passes.
+
+### Not ported (Pi-only / no Hermes surface)
+- v2 rule engine, contracts, packs, resolvers, trust store, detectors/transforms, replay, distill, eval/screening, CLI, `modulator-harness`, `MODULATOR_*` env unification (Hermes uses `MODULATOR_GUARD_*`), Pi/Dsh/OpenCode adapters and probes, isolated same-model self-review, `limit-test-time` (Pi sessions only), hangup/signal handling in `scripts/ab.mjs` and the checkpoint runner, demo/HTML report, package rename + Apache-2.0 relicense (this fork stays GPL-3.0-only), docs restructuring. Hermes equivalents (hooks, JSON summary, external reviewers) cover the behavior; per-commit detail in `d31263d..74b51ce`.
+
+### Deferred (unclear — question recorded)
+- Per-case regression + summary-based pass/fail (see above): does summary parsing belong in `_result_passed`, or stay exit-code-only?
+- `e3cb31f` live-check-only-with-shell: Hermes review sessions always have `terminal`; revisit if a shell-less review toolset appears.
+- `ebcc7bc`/`28bdb8d` committed-work self-review: Hermes has no isolated review subsession; the builder's own `complete_review` covers verdict shape only.
+- `0dbef73` `MODULATOR_DISABLE_RULES`: no per-rule disable config in Hermes; per-session bypass + env kill switch exist instead.
+
+Fork base: upstream `74b51ce`.
+
 ## [hermes 0.3.1] - 2026-12-23
 
 ### Fixed (dual-model review consensus: DeepSeek V4.1 Flash + Beam Contributor both NEEDS-FIX)

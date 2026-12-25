@@ -471,6 +471,84 @@ def test_stuck_repair_nudge():
     assert out and "stuck repair" in out, out
 
 
+# --- v0.4 upstream realign (2026-12-24): shell-command, jsonc, aliases -----
+
+def test_timeout_wrapped_run_matches_bare_claim():
+    reset()
+    _file_matrix()
+    _observe_run("timeout 60s npm test", True)
+    out = mg._certify_tool(args={"verified_requirements": _verified(),
+                                 "self_review": _self_review()}, **sess())
+    assert '"ok": true' in out, out
+    # unknown timeout option must NOT unwrap (fail closed)
+    assert mg._command_matches("npm test", "timeout --bogus 5 npm test") is False
+    # gtimeout (macOS coreutils name) records and matches too (review fix)
+    assert mg._looks_like_test_run("gtimeout 60 npm test") is not None
+    assert mg._command_matches("npm test", "gtimeout 60 npm test") is True
+    assert mg._looks_like_test_run("gtimeout --help npm test") is None
+
+
+def test_masked_pipe_still_rejected_after_unwrap():
+    reset()
+    _file_matrix()
+    mg.post_tool_call(tool_name="terminal",
+                      args={"command": "timeout 60 npm test | tail -5"},
+                      result='{"exit_code": 0}', status="ok", **sess())
+    out = mg._certify_tool(args={"verified_requirements": _verified(),
+                                 "self_review": _self_review()}, **sess())
+    assert '"ok": false' in out and "not backed" in out, out
+
+
+def test_json_truncation_detected_but_jsonc_complete_not_flagged():
+    reset()
+    truncated = '{"a": 1, "b": ' + "x" * 200
+    note = mg._truncate_note("ok", "write_file",
+                             {"path": "cfg.json", "content": truncated})
+    assert note and "json" in note.lower(), note
+    jsonc = '// comment\n{"a": 1, /* block */ "b": 2,}\n' + " " * 200
+    assert mg._truncate_note("ok", "write_file",
+                             {"path": "cfg.json", "content": jsonc}) is None
+    assert mg._json_truncation_problem('{"a": 1 /* open ' + "x" * 50) is not None
+
+
+def test_matrix_string_edge_case_and_certify_status_alias():
+    reset()
+    rows = _matrix_rows()
+    rows[0]["edge_or_fault_cases"] = "off-by-one boundary"
+    out = mg._matrix_tool(args={"requirements": rows}, **sess())
+    assert '"ok": true' in out, out
+    _observe_run("npm test", True)
+    verified = _verified()
+    verified[0]["status"] = "pass"
+    out = mg._certify_tool(args={"verified_requirements": verified,
+                                 "self_review": _self_review()}, **sess())
+    assert '"ok": true' in out, out
+
+
+def test_rejected_findings_validated_and_recorded():
+    reset()
+    mg._SETTINGS["hygiene_gate"] = False
+    _observe_run("npm test", True)
+    # both requirement and evidence -> refused
+    out = mg._complete_build_tool(args={
+        "summary": "x", "tests_run": ["npm test"],
+        "rejected_findings": [{"finding": 1, "requirement": "spec says no",
+                               "evidence": "src/a.py:1: x"}]}, **sess())
+    assert '"ok": false' in out and "rejected_findings" in out, out
+    # exactly one -> accepted and recorded
+    out = mg._complete_build_tool(args={
+        "summary": "x", "tests_run": ["npm test"],
+        "rejected_findings": [{"finding": 1,
+                               "requirement": "spec line: do not flag this"}]},
+        **sess())
+    assert '"ok": true' in out, out
+    st = mg._state("test-session")
+    assert st.get("rejected_findings"), st
+    # metrics exposes rejected findings for user verification
+    m = mg._metrics_tool(args={}, **sess())
+    assert "rejected_findings" in m, m
+
+
 def test_env_sheet_and_metrics():
     reset()
     out = mg._env_sheet_tool(args={}, **sess())

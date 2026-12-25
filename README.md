@@ -2,7 +2,7 @@
 
 Runtime guards and spec/build/review skills for [Hermes Agent](https://hermes-agent.nousresearch.com), ported from [PathGuided/pi-modulator](https://github.com/PathGuided/pi-modulator) (`@pathguided/pi-modulator`, for Pi v1.9+).
 
-This is a fork of pi-modulator (upstream commit `d31263d`). The upstream Pi runtime — `extensions/modulator.ts`, the `src/*.mjs` engine, profiles, schema, A/B harness (`scripts/ab.mjs`, `scripts/visualize-ab.mjs`), demo, and examples — is kept intact so the two projects stay diffable and Pi-side evaluations remain runnable. The Hermes port lives under `hermes/`:
+This is a fork of pi-modulator (upstream commit `74b51ce`). The upstream Pi runtime — `extensions/modulator.ts`, the `src/*.mjs` engine, profiles, schema, A/B harness (`scripts/ab.mjs`, `scripts/visualize-ab.mjs`), demo, and examples — is kept intact so the two projects stay diffable and Pi-side evaluations remain runnable. The Hermes port lives under `hermes/`:
 
 - `hermes/plugins/modulator-guard/` — the enforcement plugin (`plugin.yaml` + `__init__.py`, 7 tools, 4 hooks), rebuilding pi-modulator's engine primitives on Hermes legacy hooks (`pre_tool_call`, `post_tool_call`, `transform_tool_result`, `pre_llm_call`).
 - `hermes/skills/modulator-spec|build|review/` — the three upstream skills, hand-ported to Hermes tools (`read_file`/`search_files`/`patch`/`write_file`/`terminal`). Pi's `modulator_artifact` and `modulator_complete_*` map to `modulator_guard_matrix`, `modulator_guard_certify`, `modulator_guard_complete_build`, and `modulator_guard_complete_review`.
@@ -52,7 +52,7 @@ Then start a fresh Hermes session. On a medium/hard spec (5+ `REQ-*` + Acceptanc
 | broad traversal safety (habit-guards) | `pre_tool_call` block | Refuses `rm -rf /`, `find /`, `$HOME` recursion, system-dir redirects. |
 | `junior_protocol_gate` pre-edit matrix | `pre_tool_call` block | First production edit on a medium/hard spec blocked until `modulator_guard_matrix` filed. |
 | `junior_protocol_gate` done-done | `modulator_guard_certify` + `modulator_guard_complete_build` | Certify cross-checks `verified` + `last_run_passed` against observed passing runs; complete refuses without matrix/certification/test updates. |
-| `partial_write_recovery` | `transform_tool_result` nudge | Brace/paren balance + dangling-EOF + Python `compile()` check after writes. |
+| `partial_write_recovery` | `transform_tool_result` nudge | Brace/paren balance + dangling-EOF + Python `compile()` + strict/jsonc JSON parse check after writes (upstream `73bd359`). |
 | `edit_ergonomics` | nudge | After 2 patch failures on one file: re-read, larger unique anchor. |
 | `missing_path_inventory` | nudge | Nonexistent path → nearby verified siblings listed. |
 | `parallelize_serial_tools` / `serial_lookup_stop` | nudge | 4+ single-file reads → batch in one turn. |
@@ -60,7 +60,8 @@ Then start a fresh Hermes session. On a medium/hard spec (5+ `REQ-*` + Acceptanc
 | `pre_commit_hygiene` | nudge after `git commit` + gate | `git diff --check`, touched `.py` syntax, warning-suppression additions, stray `tmp_*` files. |
 | `stuck_repair_pivot` | nudge | Same normalized failure signature 3× → pivot to a new hypothesis. |
 | `cold_diff_audit` | `modulator_guard_complete_build` gate | 40+ changed lines without an observed `git diff` inspection → refuse. |
-| `verification_gate` | `modulator_guard_complete_build` gate | Claimed `tests_run` must have been observed passing in-session. |
+| `verification_gate` | `modulator_guard_complete_build` gate | Claimed `tests_run` must have been observed passing in-session. `timeout`/`time`-wrapped runs match bare claims (upstream `2ee0ff4`); `||`/`;`/`|` masking still rejected. |
+| `rejected_findings` (builder disputes a review finding) | `modulator_guard_complete_build` arg | Exactly one of `requirement`/`evidence` (`path:line` required); validated + recorded in metrics for user verification (upstream `2fa7b60`). |
 | `env_fact_sheet` | `modulator_guard_env_sheet` tool | Host/toolchain/git facts, secret-redacted, ≤480 chars (≤640 review). |
 | `turn0_rule` (build contract) | `pre_llm_call` hint | Short contract text on turn 0; hosts without hint surfacing ignore it. |
 | `review_inspection_nudges` | nudges | Seam audit after 2 review calls; live-probe nudge after 4 calls with zero execution. |
@@ -91,7 +92,7 @@ Each task is `{"id", "repo", "prompt", "check"|"expected_contains"}`. The upstre
 
 This repo tracks [PathGuided/pi-modulator](https://github.com/PathGuided/pi-modulator) daily: new upstream commits are reviewed for portable primitives (engine guards, profiles, skills, harness ideas), ported into `hermes/`, tested, and committed with the upstream SHA in the message. Pi-only changes (extension API, demo runner, HTML report) are recorded in `CHANGELOG.md` and left unported with the reason noted.
 
-Forked from upstream commit `d31263d` ("docs: rewrite READMEs and changelog in plain English (#1)").
+Forked from upstream commit `74b51ce` ("feat(harness): continue a saved session (#97)"). The upstream v2 engine/packs/adapters are Pi (and OpenCode/DSH) surfaces with no Hermes target — see CHANGELOG `[hermes 0.4.0]` for the per-commit triage.
 
 ---
 
