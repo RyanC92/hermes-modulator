@@ -441,28 +441,69 @@ def test_check_key(command: str) -> str:
     return _normalize_command_for_key(command).lower()[:160]
 
 
+MAX_CASES_PER_CHECK = 500
+MAX_TEST_CHECKS = 200
+
+
+def _set_newest(mapping: dict, key: Any, value: Any, limit: int) -> None:
+    if key in mapping:
+        del mapping[key]
+    mapping[key] = value
+    while len(mapping) > limit:
+        mapping.pop(next(iter(mapping)))
+
+
 def record_test_run(checks: dict, run: dict) -> None:
+    """Port of upstream recordTestRun: per-case failure counts since last pass.
+
+    A case name has an entry only after it passed in this check (null name =
+    whole-check pass). `failing`/`passedRevision`/`coveredBySuite` feed the
+    finish-time regression detector.
+    """
     cmd = run.get("command") or ""
     key = test_check_key(cmd)
-    entry = checks.get(key)
-    if entry is None:
-        entry = {"command": cmd, "target": run.get("target"), "cases": {}, "runs": []}
-        checks[key] = entry
-    entry["target"] = run.get("target") or entry.get("target")
-    failed = run.get("failed_cases") or []
-    passed_cases = run.get("passed_cases") or []
-    for line in failed:
-        name = test_case_name(line)
-        rec = entry["cases"].setdefault(name, {"count": 0, "line": line})
-        rec["count"] += 1
-        rec["line"] = line
-    for line in passed_cases:
-        name = test_case_name(line)
-        if name in entry["cases"]:
-            # A passing run of this case clears its failure history for
-            # regression counting; the run itself is the evidence.
-            entry["cases"].pop(name, None)
-    entry["runs"].append(run)
+    previous = checks.get(key) or {}
+    cases: dict[Any, Any] = dict(previous.get("cases") or {})
+    passed_names = case_names(run.get("passed_cases"))
+    failed_names: dict[Any, Any] = {}
+    for line in (run.get("failed_cases") or []):
+        if isinstance(line, str):
+            failed_names[test_case_name(line)] = line
+    failed_names.pop(None, None)
+    passed = run.get("passed") is True
+    passed_before = None in cases
+    none_still_pass = passed_before and not any(n in passed_names for n in cases)
+    if passed:
+        passed_names.add(None)
+    elif run.get("passed") is False and not run.get("failed_cases"):
+        failed_names[None] = None
+    for name in passed_names:
+        if name not in failed_names:
+            _set_newest(cases, name, {"count": 0}, MAX_CASES_PER_CHECK)
+    for name, line in failed_names.items():
+        if name in passed_names:
+            cases.pop(name, None)
+        elif name in cases:
+            rec = cases[name]
+            _set_newest(cases, name, {"count": (rec.get("count") or 0) + 1, "line": line},
+                        MAX_CASES_PER_CHECK)
+    failing = bool(passed_before and not passed
+                   and (none_still_pass or any((r.get("count") or 0) > 0 for r in cases.values()
+                                                if isinstance(r, dict))))
+    passed_revision = run.get("revision_sha256") if passed else previous.get("passedRevision")
+    _set_newest(checks, key, {"command": cmd, "cases": cases, "failing": failing,
+                              "passedRevision": passed_revision,
+                              "target": run.get("target") or previous.get("target"),
+                              "coveredBySuite": previous.get("coveredBySuite", False)}, MAX_TEST_CHECKS)
+    if not passed:
+        return
+    for other_key, entry in list(checks.items()):
+        if other_key == key or not isinstance(entry, dict) or not entry.get("failing"):
+            continue
+        names = [n for n in (entry.get("cases") or {}) if n is not None]
+        if names and all(n in passed_names for n in names):
+            entry["failing"] = False
+            entry["coveredBySuite"] = True
 
 
 def collect_test_checks(event: Any, state: Any) -> dict:

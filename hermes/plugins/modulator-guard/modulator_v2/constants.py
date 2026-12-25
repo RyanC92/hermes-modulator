@@ -30,6 +30,18 @@ PACK_LAYER_SET = frozenset(PACK_LAYERS)
 PACK_PRECEDENCE = ("team", "stack", "universal")
 ACTION_TYPES = ("tell", "change", "refuse", "review")
 ACTION_TYPE_SET = frozenset(ACTION_TYPES)
+
+_LOW_COST_GPT = [c for n in ("gpt-5-mini", "gpt-5-nano", "gpt-6-luna")
+                 for c in (n, n + "-20*", n + ":*", n + "-batch", n + "-fast")]
+FRONTIER_INCLUDE = (
+    "claude-opus-*", "claude-sonnet-*", "claude-fable-*", "claude-mythos-*",
+    "gpt-5*", "gpt-6*", "gpt-*-latest", "o3*", "o4*",
+    "gemini-2.5-pro*", "gemini-3*-pro*", "gemini-pro-latest",
+    "gemini-*argon*", "gemini-*carbon*", "gemini-*neon*",
+)
+MODEL_GROUPS = {
+    "frontier": {"include": FRONTIER_INCLUDE, "exclude": tuple(_LOW_COST_GPT)},
+}
 ALLOWED_ACTIONS_BY_EVENT = {
     "start": ("tell",),
     "tool_call": ("tell", "change", "refuse"),

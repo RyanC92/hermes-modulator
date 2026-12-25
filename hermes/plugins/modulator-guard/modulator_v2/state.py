@@ -78,8 +78,8 @@ def create_session_state(session_id: str) -> dict[str, Any]:
             "missingSpend": False, "elapsedMs": 0, "spendUsd": 0,
             "reviewSessions": 0, "retryCount": 0,
         },
-        "deferredTriggers": set(),
-        "deferredObserverTriggers": set(),
+        "deferredTriggers": {},
+        "deferredObserverTriggers": {},
         "obligations": {},
         "supersededRevisions": {},
         "observerObligations": {},
@@ -144,26 +144,9 @@ def _collect_test_runs(event: Optional[dict]) -> list[dict]:
 
 
 def _record_test_run(checks: dict, run: dict) -> None:
-    cmd = run.get("command") or ""
-    key = _test_check_key(cmd)
-    entry = checks.get(key)
-    if entry is None:
-        entry = {"command": cmd, "target": run.get("target"),
-                 "cases": {}, "runs": []}
-        checks[key] = entry
-    # legacy entries created before 'cases' existed: backfill
-    entry.setdefault("cases", {})
-    entry["target"] = run.get("target") or entry.get("target")
-    for line in (run.get("failed_cases") or []):
-        if isinstance(line, str):
-            name = _test_case_name(line)
-            rec = entry["cases"].setdefault(name, {"count": 0, "line": line})
-            rec["count"] += 1
-            rec["line"] = line
-    for line in (run.get("passed_cases") or []):
-        if isinstance(line, str):
-            entry["cases"].pop(_test_case_name(line), None)
-    entry["runs"].append(run)
+    # Delegate to the canonical recorder (upstream shares one implementation).
+    from .helpers import record_test_run
+    record_test_run(checks, run)
 
 
 def _test_case_name(line: str) -> str:

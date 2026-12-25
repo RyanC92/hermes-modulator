@@ -27,7 +27,7 @@ from .helpers import (
     git_path, has_missing_observation, is_cancelled_or_timed_out,
     is_execution_event, is_lookup_event, latest_run_status,
     latest_runs_for_revision, matches_any_glob, normalize_path,
-    source_edited_since_check, test_case_name, unknown_result,
+    source_edited_since_check, test_case_name, test_check_key, unknown_result,
 )
 from .patterns import command_match
 
@@ -279,50 +279,123 @@ def det_file_parses(event, state, params_or_origin=None):
 def det_tests_regressed_twice(event, state, params_or_origin=None):
     event = _ev(event)
     state = state if isinstance(state, dict) else {}
+    if is_cancelled_or_timed_out(event):
+        return unknown_result()
+    if event.get("type") == "finish":
+        return _failed_checks_at_finish(event, state)
     if has_missing_observation(event, ["test_runs"]):
         return unknown_result()
+    current_runs = _obs(event).get("test_runs")
+    if not isinstance(current_runs, list) or not current_runs:
+        return detector_result(False)
+    params = _params(params_or_origin)
+    min_regressions = params.get("min_regressions", 2)
+    if not isinstance(min_regressions, (int, float)) or isinstance(min_regressions, bool):
+        min_regressions = 2
     checks = collect_test_checks(event, state)
-    for key, entry in checks.items():
-        runs = entry.get("runs") or []
-        if len(runs) < 3:
+    regressions: dict[str, dict] = {}
+    for run in current_runs:
+        if not isinstance(run, dict) or run.get("passed") is None:
             continue
-        passed_flags = [
-            (r.get("passed") if isinstance(r.get("passed"), bool) else None) for r in runs]
-        # regressed then still failing: seen passing (after the failing run
-        # sequence started) followed by 2 failing runs
-        seen_pass = False
-        fails = 0
-        for flag in passed_flags:
-            if flag is True:
-                seen_pass = True
-                fails = 0
-            elif flag is False and seen_pass:
-                fails += 1
-                if fails >= 2:
-                    good = _regressed_cases(entry, state)
-                    out = detector_result(True)
-                    out["facts"] = {
-                        "regressed": good["regressed"],
-                        "regressed_check": good["regressed_check"],
-                    }
-                    return out
-    return detector_result(False)
+        check = test_check_key(str(run.get("command") or ""))
+        entry = checks.get(check)
+        if entry is None:
+            continue
+        cases = entry.get("cases") or {}
+        failed_names = case_names(run.get("failed_cases")) if run.get("failed_cases") else {None}
+        for name in failed_names:
+            rec = cases.get(name) if name is not None else None
+            count = (rec.get("count") if isinstance(rec, dict) else None) or 0
+            if count < min_regressions:
+                continue
+            slot = regressions.setdefault(check, {"command": run.get("command") or "", "names": set()})
+            slot["names"].add(name if name is not None else (run.get("command") or ""))
+    if not regressions:
+        return detector_result(False)
+    open_origins = state.get("openOrigins") or []
+    matches = []
+    for check, slot in regressions.items():
+        entry = checks[check]
+        unresolved: dict[Any, Any] = {}
+        previous = next((o for o in open_origins if isinstance(o, dict) and o.get("check") == check), None)
+        if previous:
+            for line in (previous.get("regressed_cases") or []):
+                unresolved[test_case_name(line)] = line
+        for name, rec in (entry.get("cases") or {}).items():
+            if name is not None and isinstance(rec, dict) and (rec.get("count") or 0) >= min_regressions:
+                unresolved[name] = rec.get("line")
+        origin: dict[str, Any] = {"check": check, "command": slot["command"]}
+        if unresolved:
+            origin["regressed_cases"] = [v for v in unresolved.values() if isinstance(v, str)]
+        matches.append({
+            "facts": {
+                "regressed": ", ".join(sorted(set(slot["names"]) | {k for k in unresolved if k is not None})),
+                "regressed_check": slot["command"],
+            },
+            "origin": origin,
+        })
+    first, rest = matches[0], matches[1:]
+    out = detector_result(True)
+    out["facts"] = first["facts"]
+    out["origin"] = first["origin"]
+    if rest:
+        out["additionalMatches"] = rest
+    return out
 
 
-def _regressed_cases(entry: dict, state: dict) -> dict:
-    runs = entry.get("runs") or []
-    regressed = []
-    seen_pass = False
-    for r in runs:
-        if r.get("passed") is True:
-            seen_pass = True
-        elif r.get("passed") is False and seen_pass:
-            for name in case_names(r.get("failed_cases")):
-                if name not in regressed:
-                    regressed.append(name)
-    check = entry.get("command") or ""
-    reg_text = ", ".join(regressed) if regressed else check
-    return {"regressed": reg_text, "regressed_check": check}
+def _failed_checks_at_finish(event: dict, state: dict) -> dict:
+    """Checks that passed earlier and failed in their latest run, at finish."""
+    if event.get("finish_status") != "attempt" or event.get("role") != "build":
+        return detector_result(False)
+    held = {o.get("check") for o in (state.get("openOrigins") or []) if isinstance(o, dict)}
+    current_revs: set[str] = set()
+    git = _obs(event).get("git")
+    if isinstance(git, dict):
+        if git.get("dirty") is False:
+            head = git.get("head_sha")
+            if isinstance(head, str) and head:
+                current_revs.add("sha256:" + hashlib.sha256(head.encode("utf-8")).hexdigest())
+        d = git.get("diff_sha256")
+        if isinstance(d, str) and d:
+            current_revs.add(d)
+    facts = _facts(event)
+    for k in ("ts_input_digest", "elixir_input_digest"):
+        v = facts.get(k)
+        if isinstance(v, str) and v:
+            current_revs.add(v)
+    matches = []
+    for check, entry in collect_test_checks(event, state).items():
+        if check in held:
+            continue
+        cases = entry.get("cases") or {}
+        failing = any(isinstance(r, dict) and r.get("count", 0) > 0 for r in cases.values())
+        if not failing:
+            continue
+        passed_rev = entry.get("passedRevision")
+        if passed_rev and passed_rev in current_revs:
+            continue
+        regressed = sorted(n for n, r in cases.items()
+                             if n is not None and isinstance(r, dict) and r.get("count", 0) > 0)
+        origin: dict[str, Any] = {"check": check, "command": entry.get("command") or "", "finish_only": True}
+        lines = [cases[n].get("line") for n in regressed if isinstance(cases[n].get("line"), str)]
+        if lines:
+            origin["regressed_cases"] = lines
+        matches.append({
+            "facts": {
+                "regressed": ", ".join(regressed) or (entry.get("command") or ""),
+                "regressed_check": entry.get("command") or "",
+            },
+            "origin": origin,
+        })
+    if not matches:
+        return detector_result(False)
+    first, rest = matches[0], matches[1:]
+    out = detector_result(True)
+    out["facts"] = first["facts"]
+    out["origin"] = first["origin"]
+    if rest:
+        out["additionalMatches"] = rest
+    return out
 
 
 def det_tests_green(event, state, params_or_origin=None):
@@ -874,8 +947,9 @@ def normalize_tool_args(args: dict, params: Optional[dict] = None) -> dict:
 DETECTOR_DEFS: dict[str, dict[str, Any]] = {}
 
 
-def _reg(name: str, run: DetFn, expect: bool = False) -> dict:
+def _reg(name: str, run: DetFn, expect: bool = False, **kw: Any) -> dict:
     entry = {"name": name, "run": run, "expect": expect}
+    entry.update(kw)
     DETECTOR_DEFS[name] = entry
     return entry
 
@@ -898,7 +972,7 @@ _reg("long_shell_output", det_long_shell_output)
 _reg("output_over", det_output_over)
 _reg("file_incomplete", det_file_incomplete)
 _reg("file_parses", det_file_parses, expect=True)
-_reg("tests_regressed_twice", det_tests_regressed_twice)
+_reg("tests_regressed_twice", det_tests_regressed_twice, recheck_at_finish=True)
 _reg("tests_green", det_tests_green, expect=True)
 _reg("diff_unclean", det_diff_unclean)
 _reg("diff_clean", det_diff_clean, expect=True)

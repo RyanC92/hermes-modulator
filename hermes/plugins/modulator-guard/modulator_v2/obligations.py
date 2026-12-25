@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import re
 from typing import Any, Callable, Optional
 
 from .constants import SCHEMA_VERSIONS
@@ -20,12 +21,184 @@ from .state import (
 from .validators import validate_record
 
 
+def _split_shell(command: str) -> list[tuple[str, Optional[str], int, int]]:
+    """Split into (text, operator-after, start, end) segments; end excludes
+    the operator (upstream splitShellCommand shape)."""
+    segs: list[tuple[str, Optional[str], int, int]] = []
+    buf: list[str] = []
+    seg_start = 0
+    i, n = 0, len(command)
+    quote: Optional[str] = None
+    depth = 0
+
+    def flush(op: Optional[str], end: int) -> None:
+        raw = "".join(buf)
+        text = raw.strip()
+        if text:
+            lead = len(raw) - len(raw.lstrip())
+            trail = len(raw.rstrip())
+            segs.append((text, op, seg_start + lead, seg_start + trail))
+        buf.clear()
+
+    while i < n:
+        ch = command[i]
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            buf.append(command[i + 1])
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and command[i + 1] == "(":
+            depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "(" and depth > 0:
+            depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ")" and depth > 0:
+            depth -= 1
+            buf.append(ch)
+            i += 1
+            continue
+        if depth == 0:
+            two = command[i:i + 2]
+            if two in ("&&", "||"):
+                flush(two, i)
+                i += 2
+                seg_start = i
+                continue
+            if ch in "|&;\n":
+                flush(ch if ch != "\n" else ";", i)
+                i += 1
+                seg_start = i
+                continue
+        buf.append(ch)
+        i += 1
+    if "".join(buf).strip() or not segs:
+        flush(None, n)
+    # Upstream: a trailing ';'/newline terminator becomes end-of-list.
+    if segs and not "".join(buf).strip() and segs[-1][1] in (";",):
+        t, _op, s, e = segs[-1]
+        segs[-1] = (t, None, s, e)
+    return segs
+
+
+_RE_ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_RE_EXIT_CODE = re.compile(r"^\d+$")
+
+
 def _exit_code_proves(pattern: str, command: Optional[str]) -> bool:
-    """Hermes fallback for upstream exitCodeProves: pattern matches the
-    observed command (which had exit_code 0 and is_error False)."""
-    if not command:
+    """True when exit 0 proves the command named by `pattern` succeeded.
+
+    Port of upstream exitCodeProves (shell-command.mjs), POSIX subset:
+    the pattern must match the shortest slice naming it; that slice's last
+    segment must end the list in a failure-propagating way (end, &&, or a
+    pipe under an unconditional `set -o pipefail`); no `||` short-circuit
+    may shield it; a success `exit`/`exec` before it voids the proof.
+    """
+    if not command or not isinstance(pattern, str) or not pattern:
         return False
-    return command_match(pattern, command)
+    segs = _split_shell(command)
+    if not segs:
+        return True
+    if len(segs) > 100:
+        return False
+    # Failure propagation per segment (upstream failureEndsList).
+    ends: list[bool] = []
+    pipefail = False
+    for idx, (text, op, _s, _e) in enumerate(segs):
+        before = segs[idx - 1][1] if idx > 0 else None
+        if re.match(r"^set\s", text):
+            pipefail = (before in (None, ";", "&") and op != "|"
+                        and bool(re.match(r"^set\s+-[eu]*o\s+pipefail$", text)))
+        if op == "&":
+            pipefail = False
+        ends.append(op is None or op == "&&" or (op == "|" and pipefail))
+    # Shortest matching slice per start index. Upstream slices the ORIGINAL
+    # text (leading whitespace/terminator included) — patterns like
+    # ' npm test* && echo ok' and 'npm test*;' rely on that verbatim.
+    lasts: list[int] = []
+    for first in range(len(segs)):
+        found = -1
+        for last in range(first, len(segs)):
+            lo = 0 if first == 0 else segs[first][2]
+            hi = len(command) if last == len(segs) - 1 else segs[last][3]
+            # Trailing terminator is part of the slice (upstream trims only
+            # a trailing ';' from the splitter, pattern may still name it).
+            if command_match(pattern, command[lo:hi]) or command_match(pattern, command[lo:hi] + (segs[last][1] or "")):
+                found = last
+                break
+        lasts.append(found)
+    # Early successful exit/exec before the named check voids the proof.
+    stop = -1
+    for idx, (text, op, _s, _e) in enumerate(segs):
+        if op == "|" or (idx > 0 and segs[idx - 1][1] == "|"):
+            continue
+        words = text.split()
+        head = next((j for j, w in enumerate(words)
+                     if not _RE_ENV_ASSIGN.match(w)
+                     and w not in ("!", "builtin", "command", "time")), -1)
+        if head < 0:
+            continue
+        if words[head] == "exec":
+            stop = idx
+            break
+        if words[head] in ("exit", "return"):
+            code = words[head + 1] if head + 1 < len(words) else ""
+            if not (_RE_EXIT_CODE.match(code) and 0 < int(code) < 256):
+                stop = idx
+                break
+    expected_ops = [op for _t, op, _s, _e in _split_shell(pattern)]
+    # Upstream `named`: a start whose shortest match is subsumed by a later
+    # start's shorter-or-equal match does not name the command (the wildcard
+    # case `*npm test*` over `npm test && npm test | tail` still proves via
+    # the later start only when that start itself is unmasked).
+    named = [f for f in range(len(segs)) if lasts[f] >= 0
+             and not any(0 <= lasts[o] <= lasts[f] for o in range(f + 1, len(segs)))]
+    for first in named:
+        last = lasts[first]
+        start = first
+        while start > 0 and segs[start - 1][1] == "|":
+            start -= 1
+        if start > 0 and segs[start - 1][1] == "||":
+            continue
+        if 0 <= stop < last:
+            continue
+        # Negation applies to the whole pipeline unless the pattern's own
+        # segment at that offset is also negated (upstream's `!` check).
+        expected_texts = [t for t, _o, _s, _e in _split_shell(pattern)]
+        neg_bad = False
+        for i in range(start, last + 1):
+            if segs[i - 1][1] == "|" if i > 0 else False:
+                continue
+            if segs[i][0].startswith("! ") and not (expected_texts[i - first].startswith("! ")
+                                                    if 0 <= i - first < len(expected_texts) else False):
+                neg_bad = True
+                break
+        if neg_bad:
+            continue
+        if not all(ends[last:]):
+            continue
+        if all(ends[first:last + 1]):
+            return True
+        # Explicit pipeline/fallback requested by the pattern itself.
+        if len(expected_ops) == last - first + 1 and all(
+                expected_ops[off] == segs[first + off][1] for off in range(last - first)):
+            return True
+    return False
 
 
 def parse_detector_outcome(raw: Any) -> dict:
@@ -224,7 +397,7 @@ def evaluate_obligations_for_event(*, session: dict, obligations_map: dict,
 
     if event.get("type") == "finish" and event.get("finish_status") == "attempt" \
             and not (mode == "replay" and event.get("incomplete_reason")) and deferred is not None:
-        for resolved_rule in list(deferred):
+        for resolved_rule in list(deferred.values()):
             rule = resolved_rule["rule"]
             when = rule.get("when") or {}
             detector = registry.get_detector(when.get("detector")) if hasattr(registry, "get_detector") else None
@@ -240,7 +413,7 @@ def evaluate_obligations_for_event(*, session: dict, obligations_map: dict,
             result = parse_detector_outcome(outcome_raw)
             if result["unknown"]:
                 continue
-            deferred.discard(resolved_rule)
+            deferred.pop(id(resolved_rule), None)
             if not result["matched"]:
                 continue
             matches = [outcome_raw] + list(outcome_raw.get("additionalMatches") or []) \
@@ -514,8 +687,8 @@ def get_unresolved_finish_obligations(obligations_map: dict) -> list:
 
 def adopt_obligations(*, from_session: dict, session: dict, event: dict,
                       record_store: dict, save_record: Callable) -> None:
-    for trig in list(from_session.get("deferredTriggers") or ()):
-        session.setdefault("deferredTriggers", set()).add(trig)
+    for trig in list((from_session.get("deferredTriggers") or {}).values()):
+        session.setdefault("deferredTriggers", {})[id(trig)] = trig
     for entry in get_unresolved_finish_obligations(from_session.get("obligations") or {}):
         key = entry["key"]
         own = (session.get("obligations") or {}).get(key)

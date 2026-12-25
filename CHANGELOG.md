@@ -5,6 +5,27 @@ All notable changes to `@pathguided/pi-modulator` (and the Hermes fork) will be 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [hermes 0.6.0] - 2026-12-25
+
+Daily upstream realign to `cef43d9` (83 commits since `74b51ce` reviewed; full list in `74b51ce..cef43d9`).
+
+### Ported from upstream
+- **Frontier model group (`54aba88` + `constants.mjs`/`model-id.mjs`)**: shared `frontier` group via `when.model.exclude_group`; validators accept it and reject unknown groups; unknown groups match no model (fail-closed, existing packs cannot start billed rules); exclusion beats inclusion; GPT-5 mini/nano and GPT-6 Luna (+ dated/batch/fast variants) are no longer excluded from workhorse rules. Universal + Elixir packs converted (universal digest now matches upstream `08ca4c35…`).
+- **Exit-code proof (`200cfd4`, `a9fde87`)**: obligation `expect.command` now requires exit 0 to *prove* the named command ran — full POSIX-subset port of upstream `exitCodeProves`/`splitShellCommand` (shortest matching slice, pipefail tracking, `||` shielding, `!` negation, early `exit`/`exec` veto, 100-segment cap). Piped/masked runs no longer satisfy expectations; `command_unreadable` still blocks. Verified against upstream's own test table (33 cases, 0 mismatches).
+- **Green-checkpoint regression (`57fd6ce`, `02d56d3`, `48e1cbc`, `706d3e9`, `7f67dd9`, `cef43d9`)**: `tests_regressed_twice` rewritten to upstream semantics — per-case failure counts (`recordTestRun` now tracks cases with `count`/`line`, `failing`, `passedRevision`; names exist only after a pass in that check; bounded LRU 500 cases/check, 200 checks/session), `additionalMatches` per regressed check, `origin.check`/`regressed_cases`, and finish-time recheck: a check that passed earlier and failed latest holds the finish until that same check passes again (refusal names `regressed_check` + cases). Fixed latent crash exposed by the port: deferred finish triggers were stored in a `set` but contain dicts — now identity-keyed.
+- **Packs**: TS/Elixir refuse text now warns pipes hide results (#212, #219, #231); Go pack 1.1.0 with `go-generate` rule (#227/#229); new `git` (#230) and `prisma` (#229) stack packs synced verbatim. All 9 bundled pack digests verify.
+- Guard tests 45/45 (5 new: frontier group + validator, exit-code table, regressed detector + finish recheck, pack digests).
+
+### Not ported (Pi-only / no Hermes surface)
+- Pi/DSH/OpenCode adapters and probes (`src/adapters/*`, `extensions/modulator.ts`, #119–#231 adapter work), isolated build reviews, review-brief/live-probe internals beyond what the guard already covers, harness/behavior protocols and corpora (`src/harness`, `research/behavior/*`, #209–#228 eval work), distill session-habit mining (`src/distill`, #122), coverage screening (`src/eval`, #188–#228), `scripts/ab.mjs`/`ab-reviews.mjs`/rehearsal surfaces, docs restructuring. Hermes equivalents (hooks, `hermes chat` reviews, JSON records) cover the behavior.
+
+### Deferred (unclear — question recorded)
+- Opinion packs (6, #215 opt-in build preferences) and Next.js/Expo stacks (#218): need per-package scoping + a framework detector in Hermes. Question: port the `framework` detector or keep opinion packs as documentation until Hermes has package-scoped sessions?
+- New `git`/`prisma` packs reference `git_status_changes`/`stack_signal` detectors not yet registered in Hermes (pack synced, rule inert). Wire the detectors or drop the packs from the bundled set?
+- Stack packs for Rust/Go/Python `verify-after-edit` (#182/#193/#195 check tracking): Hermes `_result_passed` is exit-code-first; per-case summaries remain unparsed (see 0.4.0 deferred note).
+
+Fork base: upstream `cef43d9`.
+
 ## [hermes 0.5.0] - 2026-12-25
 
 ### Added (v2 engine port)

@@ -145,12 +145,14 @@ def evaluate_rule_trigger(resolved_rule: dict, event: dict, session: dict,
                 and (det.get("recheck_at_finish") or "finish" in (det.get("events") or ())):
             deferred = (session["deferredObserverTriggers"] if obligations_map is session["observerObligations"]
                         else session["deferredTriggers"])
+            # Identity-keyed: resolved rules are dicts (unhashable); JS Sets
+            # compare by reference, so key by id() and keep the object alive.
             if isinstance(out, dict) and out.get("unverifiable"):
-                deferred.add(resolved_rule)
+                deferred[id(resolved_rule)] = resolved_rule
             elif det.get("recheck_at_finish") and rule.get("if_ignored"):
-                deferred.add(resolved_rule)
+                deferred[id(resolved_rule)] = resolved_rule
             else:
-                deferred.discard(resolved_rule)
+                deferred.pop(id(resolved_rule), None)
         if isinstance(out, bool):
             return {"matched": out, "detector_facts": None}
         if isinstance(out, dict):

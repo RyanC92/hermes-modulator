@@ -717,6 +717,133 @@ def test_hygiene_inspection_finds_tmp_artifact(tmp_path):
     assert any("tmp" in i.lower() for i in issues), issues
 
 
+# --- upstream cef43d9 realign (REQ-1..REQ-5) --------------------------------
+
+def test_frontier_group_excludes_low_cost_gpt():
+    from modulator_v2.validators import matches_model_condition as m
+    cond = {"exclude_group": "frontier"}
+    # Low-cost GPT variants are NOT frontier: workhorse rules apply.
+    assert m(cond, "gpt-5-mini") is True
+    assert m(cond, "gpt-5-nano-20260101") is True
+    assert m(cond, "gpt-6-luna") is True
+    assert m(cond, "openrouter/openai/gpt-5-mini") is True
+    # Frontier models are excluded.
+    assert m(cond, "gpt-5") is False
+    assert m(cond, "gpt-5-minimal") is False
+    assert m(cond, "claude-opus-4-1") is False
+    assert m(cond, "claude-sonnet-4") is False
+    # Non-frontier models unaffected.
+    assert m(cond, "deepseek-v4-flash") is True
+    # Unknown group matches nothing (fail-closed).
+    assert m({"exclude_group": "nope"}, "gpt-5") is False
+    # Exclusion beats inclusion.
+    assert m({"include": ["gpt-5*"], "exclude": ["gpt-5-mini"]}, "gpt-5-mini") is False
+    assert m({"include": ["gpt-5*"], "exclude": ["gpt-5-mini"]}, "gpt-5") is True
+
+
+def test_frontier_group_validator_rejects_unknown():
+    from modulator_v2.validators import validate_rule_pack
+    pack = {
+        "schema_version": "pathguided-modulator-rule-pack/v2",
+        "pack_id": "x-test", "layer": "universal", "version": "1.0.0",
+        "owner": "t", "rules": [{
+            "id": "r1", "pack": "universal", "description": "d",
+            "when": {"event": "tool_result", "role": "build",
+                     "model": {"exclude_group": "nope"}, "detector": "always"},
+            "do": {"tell": "hi"},
+        }],
+    }
+    res = validate_rule_pack(pack)
+    assert not res["ok"], res
+    assert any("exclude_group" in i["path"] for i in res["issues"]), res["issues"]
+
+
+def test_exit_code_proves_matches_upstream_table():
+    from modulator_v2.obligations import _exit_code_proves as f
+    true_cases = [
+        ("make docs", "make docs"), ("CI=1 npm test", "CI=1 npm test"),
+        ("cd app && npm test", "cd app && npm test"),
+        ("npm test*", "npm test && echo ok"), ("*npm test", "cd app; npm test"),
+        ("make docs*", "make docs;"), ("*npm test*", "npm ci || exit 1; npm test"),
+        ("*make docs*", "server & make docs"),
+        ("*make docs*", "set -o pipefail; make docs | tee log"),
+        ("*make docs", "printf x | make docs"),
+        ("cd app && ! make docs", "cd app && ! make docs"),
+        ("*make docs", "! false && make docs"),
+        ("*make docs*", "set -euo pipefail && make docs | tee log"),
+        ("make a && make b*", "make a && make b -j4"),
+        ("make docs | tee *", "make docs | tee log"),
+        ("npm test || true", "npm test || true"), ("npm test*;", "npm test;"),
+    ]
+    false_cases = [
+        ("npm test*", "npm test || true"), ("npm test*", "npm test & wait"),
+        ("npm test*", "npm test; true"), ("npm test*", "npm test | tail -3"),
+        ("npm test*", "npm test > log 2>&1; tail log"),
+        ("npm test*", "npm test && echo ok || echo failed"),
+        ("*npm test*", "true || npm test"),
+        ("npm run lint*npm test*", "npm run lint; npm test"),
+        ("make docs | tee *", "make docs | tee log; true"),
+        ("*make docs", "true || printf x | make docs"),
+        ("*make docs", "! make docs"),
+        ("*make docs*", "set -o pipefail; set +o pipefail; make docs | tee log"),
+        ("*make docs", "exit 0; make docs"), ("*make docs", "exec true; make docs"),
+        ("npm test* || echo *", "npm test || true || echo failed"),
+        ("npm test", "timeout 60 npm test"),
+    ]
+    for pat, cmd in true_cases:
+        assert f(pat, cmd) is True, (pat, cmd)
+    for pat, cmd in false_cases:
+        assert f(pat, cmd) is False, (pat, cmd)
+
+
+def test_regressed_twice_detector_and_finish_recheck():
+    from modulator_v2.helpers import record_test_run
+    from modulator_v2.registry import det_tests_regressed_twice
+    checks: dict = {}
+    record_test_run(checks, {"command": "npm test", "passed": True,
+                             "passed_cases": ["a", "b"]})
+    # One failure while working: no match yet (needs min_regressions=2).
+    # The detector folds the current event's runs itself (upstream
+    # collectTestChecks), so stage the first failure only via the event.
+    ev1 = {"type": "tool_result", "role": "build",
+           "observations": {"test_runs": [{"command": "npm test", "passed": False,
+                                            "failed_cases": ["a"]}]}}
+    st = {"testChecks": checks, "history": []}
+    assert det_tests_regressed_twice(ev1, st)["matched"] is False
+    # Simulate state.update folding the previous event before the next one.
+    record_test_run(checks, {"command": "npm test", "passed": False,
+                             "failed_cases": ["a"]})
+    ev2 = {"type": "tool_result", "role": "build",
+           "observations": {"test_runs": [{"command": "npm test", "passed": False,
+                                            "failed_cases": ["a"]}]}}
+    out = det_tests_regressed_twice(ev2, st)
+    assert out["matched"] is True, out
+    assert out["facts"]["regressed_check"] == "npm test"
+    assert out["origin"]["check"] == "npm test"
+    assert out["origin"]["regressed_cases"] == ["a"]
+    # Finish recheck: a check that passed earlier and failed latest holds.
+    fev = {"type": "finish", "finish_status": "attempt", "role": "build",
+           "observations": {"git": {"dirty": True, "diff_sha256": "sha256:" + "b" * 64}}}
+    fout = det_tests_regressed_twice(fev, st)
+    assert fout["matched"] is True, fout
+    assert fout["origin"].get("finish_only") is True
+    # A passing run of the same check clears both.
+    record_test_run(checks, {"command": "npm test", "passed": True,
+                             "passed_cases": ["a", "b"]})
+    assert det_tests_regressed_twice(fev, st)["matched"] is False
+
+
+def test_bundled_packs_digests_verify():
+    import json as _json
+    from modulator_v2.patterns import compute_pack_digest
+    base = Path(__file__).resolve().parent.parent / "packs"
+    packs = sorted(base.rglob("pack.json"))
+    assert packs, "no bundled packs found"
+    for p in packs:
+        d = _json.loads(p.read_text())
+        assert d["digest"] == compute_pack_digest(d), p
+
+
 if __name__ == "__main__":
     import traceback
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

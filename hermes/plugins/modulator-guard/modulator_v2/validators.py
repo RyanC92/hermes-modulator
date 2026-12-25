@@ -18,12 +18,12 @@ from .constants import (
     ACTION_TARGET_SET, ACTION_TYPES, ALLOWED_ACTIONS_BY_EVENT,
     CAPABILITY_FLAG_SET, CONTRACT_ERROR_CODES, DELIVERY_STATUS_SET,
     EVENT_TYPE_SET, FINDING_SEVERITY_SET, FINISH_KIND_SET,
-    FINISH_STATUS_SET, PACK_LAYER_SET, RECORD_MODES, RESPONSE_STATUS_SET,
-    REVIEW_VERDICT_SET, ROLE_SET, RUN_MODE_SET, SCHEMA_VERSIONS,
-    SUPPRESSION_REASON_SET, TRANSFORM_TARGET_SET,
+    FINISH_STATUS_SET, MODEL_GROUPS, PACK_LAYER_SET, RECORD_MODES,
+    RESPONSE_STATUS_SET, REVIEW_VERDICT_SET, ROLE_SET, RUN_MODE_SET,
+    SCHEMA_VERSIONS, SUPPRESSION_REASON_SET, TRANSFORM_TARGET_SET,
 )
 from .patterns import (
-    compute_pack_digest, extract_template_placeholders,
+    command_match, compute_pack_digest, extract_template_placeholders,
 )
 
 E = CONTRACT_ERROR_CODES
@@ -63,6 +63,13 @@ def normalize_model_id(model: Any) -> str:
     return model.strip().lower().split("/")[-1].split(":")[0].strip()
 
 
+def _model_pattern_match(pattern: str, target: str) -> bool:
+    pat = normalize_model_id(pattern) if "*" not in pattern else pattern.strip().lower()
+    if "*" not in pat:
+        return target == pat
+    return command_match(pat, target)
+
+
 def matches_model_condition(cond: Any, model: Any) -> bool:
     if cond is None:
         return True
@@ -72,11 +79,18 @@ def matches_model_condition(cond: Any, model: Any) -> bool:
     if isinstance(cond, dict):
         inc = cond.get("include")
         exc = cond.get("exclude")
-        if isinstance(inc, list) and inc:
-            if target not in {normalize_model_id(x) for x in inc if isinstance(x, str)}:
+        group = cond.get("exclude_group")
+        if group is not None:
+            if not (isinstance(group, str) and group in MODEL_GROUPS):
                 return False
-        if isinstance(exc, list) and exc:
-            if target in {normalize_model_id(x) for x in exc if isinstance(x, str)}:
+            if matches_model_condition(MODEL_GROUPS[group], model):
+                return False
+        # Exclusions always win over inclusions (upstream semantics).
+        if isinstance(exc, (list, tuple)) and exc:
+            if any(_model_pattern_match(x, target) for x in exc if isinstance(x, str)):
+                return False
+        if isinstance(inc, (list, tuple)) and inc:
+            if not any(_model_pattern_match(x, target) for x in inc if isinstance(x, str)):
                 return False
         return True
     return False
@@ -298,9 +312,18 @@ def _validate_rule(rule: Any, idx: int, layer: Any, issues: list[dict],
                                  f"{base}.when.model: expected string or object", rid))
         elif _is_plain(mc):
             for k in mc:
-                if k not in ("include", "exclude"):
+                if k not in ("include", "exclude", "exclude_group"):
                     issues.append(_issue(E["UNKNOWN_KEY"], f"{base}.when.model.{k}",
                                          f"{base}.when.model.{k}: unknown key", rid))
+            if not mc:
+                issues.append(_issue(E["MISSING_REQUIRED"], f"{base}.when.model",
+                                     f'{base}.when.model: model condition must specify at least one of '
+                                     f'"include", "exclude" or "exclude_group"', rid))
+            if "exclude_group" in mc and not (isinstance(mc["exclude_group"], str)
+                                              and mc["exclude_group"] in MODEL_GROUPS):
+                issues.append(_issue(E["INVALID_ENUM"], f"{base}.when.model.exclude_group",
+                                     f"{base}.when.model.exclude_group: expected one of: "
+                                     f"{', '.join(MODEL_GROUPS)}", rid))
 
     do = rule.get("do")
     if not _is_plain(do):
