@@ -1,13 +1,41 @@
 # Hermes-modulator
 
-Runtime guards and spec/build/review skills for [Hermes Agent](https://hermes-agent.nousresearch.com), ported from [PathGuided/pi-modulator](https://github.com/PathGuided/pi-modulator) (`@pathguided/pi-modulator`, for Pi v1.9+).
+**Runtime guards for Hermes Agent coding sessions — silent until a known failure pattern fires, then a short nudge or a completion refusal.** No LLM calls inside the guard; zero bytes injected on clean turns.
 
-This is a fork of pi-modulator (upstream commit `cef43d9`). The upstream Pi runtime — `extensions/modulator.ts`, the `src/*.mjs` engine, profiles, schema, A/B harness (`scripts/ab.mjs`, `scripts/visualize-ab.mjs`), demo, and examples — is kept intact so the two projects stay diffable and Pi-side evaluations remain runnable. The Hermes port lives under `hermes/`:
+Ported from [PathGuided/pi-modulator](https://github.com/PathGuided/pi-modulator) (`@pathguided/pi-modulator`, Pi v1.9+) onto Hermes hooks. Fork base `cef43d9`, realigned daily (see [CHANGELOG](CHANGELOG.md)).
 
-- `hermes/plugins/modulator-guard/` — the enforcement plugin (`plugin.yaml` + `__init__.py`, 7 tools, 4 hooks), rebuilding pi-modulator's engine primitives on Hermes legacy hooks (`pre_tool_call`, `post_tool_call`, `transform_tool_result`, `pre_llm_call`).
-- `hermes/skills/modulator-spec|build|review/` — the three upstream skills, hand-ported to Hermes tools (`read_file`/`search_files`/`patch`/`write_file`/`terminal`). Pi's `modulator_artifact` and `modulator_complete_*` map to `modulator_guard_matrix`, `modulator_guard_certify`, `modulator_guard_complete_build`, and `modulator_guard_complete_review`.
-- `hermes/profiles/validate_profiles.py` — fail-closed validator for `profiles/*.profile.json` (schema subset + SHA-256 pins). Hermes has no declarative profile runtime, so the JSON profiles are the reference source; the guard plugin encodes the two DeepSeek profiles' 18 rules as dose caps.
-- `hermes/scripts/ab_hermes.py` — A/B harness equivalent: `vanilla` (`MODULATOR_GUARD_OFF=1`), `shadow` (`MODULATOR_GUARD_SHADOW=1`), and `profiled` arms via `hermes chat`, graded by each task's `check` command.
+```sh
+git clone https://github.com/RyanC92/hermes-modulator
+cp -a hermes-modulator/hermes/plugins/modulator-guard ~/.hermes/plugins/
+hermes plugins enable hermes-modulator
+python3 ~/.hermes/plugins/modulator-guard/tests/test_guard.py   # 48/48
+```
+
+Then start a fresh Hermes session. On a medium/hard spec the first production edit is blocked until a requirements-to-test matrix is filed; shell writes to source files are blocked (use native edit tools); completion refuses while tests are regressed or certification doesn't match an observed passing run.
+
+## What it catches
+
+| Failure pattern | Response |
+|---|---|
+| Patching source via `cat >` / `sed -i` / heredoc | **Blocked** (`pre_tool_call`) — marker `modulator-guard:allow-shell-patch` exempts deliberate writes |
+| Editing a medium/hard spec with no test matrix | **Blocked** until `modulator_guard_matrix` filed |
+| `rm -rf /`, `find /`, `$HOME` recursion, system-dir redirects | **Blocked** |
+| Test passed, then failed twice; finish attempted | **Refused** — holds until the same check passes again (names `regressed_check` + cases) |
+| `npm test \| tail` / `npm test & wait` as "proof" | **Rejected** — masked runs don't satisfy obligations; `pipefail` pipelines do |
+| Certifying a test that never ran (or failed) | **Refused** — cross-checked against observed in-session runs |
+| Truncated write, missed edit anchor ×2, 4+ serial reads, same failure ×3 | Nudge with the exact gap to fix |
+| Frontier models on workhorse rules | Skipped — but GPT-5 mini/nano and GPT-6 Luna still get guarded |
+
+Full primitive table, honest limits, and A/B harness below. Upstream Pi runtime docs follow under [Upstream](#upstream-pathguidedpi-modulator).
+
+## Layout
+
+- `hermes/plugins/modulator-guard/` — enforcement plugin (`plugin.yaml` + `__init__.py`, 7 tools, 4 hooks) + `modulator_v2/` rule engine and bundled packs (universal + stack: TS, Go, Elixir, Rust, Python, git, prisma).
+- `hermes/skills/modulator-spec|build|review/` — upstream skills hand-ported to Hermes tools (`read_file`/`search_files`/`patch`/`write_file`/`terminal`).
+- `hermes/profiles/validate_profiles.py` — fail-closed validator for `profiles/*.profile.json` (schema + SHA-256 pins); the two DeepSeek profiles' 18 rules are encoded as dose caps in the plugin.
+- `hermes/scripts/ab_hermes.py` — A/B harness: `vanilla` / `shadow` / `profiled` arms via `hermes chat`, graded by each task's `check` command.
+
+Upstream Pi runtime (`extensions/`, `src/*.mjs`, demo, HTML report) is kept intact for diffability; Pi-only surfaces and why they're unported are recorded in [CHANGELOG](CHANGELOG.md).
 
 ## Why this exists
 
@@ -38,7 +66,7 @@ Verify:
 
 ```sh
 hermes plugins doctor ~/.hermes/plugins/modulator-guard
-python3 ~/.hermes/plugins/modulator-guard/tests/test_guard.py   # 45/45
+python3 ~/.hermes/plugins/modulator-guard/tests/test_guard.py   # 48/48
 python3 hermes/profiles/validate_profiles.py                     # profile pins
 ```
 
@@ -97,6 +125,9 @@ This repo tracks [PathGuided/pi-modulator](https://github.com/PathGuided/pi-modu
 Forked from upstream commit `cef43d9` ("fix(stacks): require passing checks in each edited project (#231)"). The v2 engine/packs are ported into `hermes/plugins/modulator-guard/` (see CHANGELOG `[hermes 0.5.0]`/`[0.6.0]`); Pi-only adapters/harness/eval surfaces remain unported with reasons recorded there.
 
 ---
+
+<details>
+<summary><strong>Upstream Pi runtime docs (@pathguided/pi-modulator)</strong> — click to expand</summary>
 
 # Upstream: @pathguided/pi-modulator
 
@@ -314,3 +345,5 @@ npm run smoke # End-to-end Pi CLI install and extension smoke test in an isolate
 ## License
 
 GPL-3.0-only. See [LICENSE](LICENSE).
+
+</details>
