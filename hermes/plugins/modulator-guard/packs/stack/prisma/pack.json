@@ -1,0 +1,38 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-prisma",
+  "layer": "stack",
+  "version": "1.0.0",
+  "owner": "pathguided",
+  "digest": "sha256:841e63652d287ffd5ed553f573975ee12d9003cc7228e84b9ffa1b12a824753b",
+  "description": "Check whether a schema edit requires refreshing the Prisma client.",
+  "rules": [
+    {
+      "id": "prisma-client",
+      "pack": "stack",
+      "description": "Check whether a schema edit requires refreshing the Prisma client.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "edit",
+          "write"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "prisma-client"
+        }
+      },
+      "do": {
+        "tell": "This Prisma schema generates a client. Check whether the changed fields affect callers and generated types. Use the owning package’s generation workflow if allowed. If CI owns generation, leave generated files alone and report the pending step. Check migration policy separately."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "prisma",
+        "guidance"
+      ]
+    }
+  ]
+}

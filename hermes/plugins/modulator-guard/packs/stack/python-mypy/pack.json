@@ -1,0 +1,99 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-python-mypy",
+  "layer": "stack",
+  "version": "1.0.0",
+  "owner": "pathguided",
+  "digest": "sha256:df5dfdff3eee5079a19698e85043462f3d0ba76d5caa76850a3580dddcd750aa",
+  "description": "Conservative stack pack for Python projects that configure mypy.",
+  "rules": [
+    {
+      "id": "python-mypy-before-finish",
+      "pack": "stack",
+      "description": "Require a passing mypy run on the current code after a Python edit.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "detector": "files_edited",
+        "params": {
+          "globs": [
+            "**/*.py",
+            "**/*.pyi",
+            "**/pyproject.toml"
+          ],
+          "exclude_globs": [
+            "**/.venv/**",
+            "**/venv/**",
+            "**/site-packages/**"
+          ]
+        }
+      },
+      "do": {
+        "tell": "Python code changed. Before finishing, run `mypy` as the project configures it, through the project's own runner if it has one (for example `uv run mypy`)."
+      },
+      "expect": {
+        "detector": "command_passed_for_head",
+        "params": {
+          "command_patterns": [
+            "mypy",
+            "mypy *",
+            ".venv/bin/mypy",
+            ".venv/bin/mypy *",
+            "./.venv/bin/mypy",
+            "./.venv/bin/mypy *",
+            "venv/bin/mypy",
+            "venv/bin/mypy *",
+            ".venv/Scripts/mypy",
+            ".venv/Scripts/mypy *",
+            "venv/Scripts/mypy",
+            "venv/Scripts/mypy *",
+            "python -m mypy",
+            "python -m mypy *",
+            "python3 -m mypy",
+            "python3 -m mypy *",
+            ".venv/bin/python -m mypy",
+            ".venv/bin/python -m mypy *",
+            "uv run mypy",
+            "uv run mypy *",
+            "uv run python -m mypy",
+            "uv run python -m mypy *",
+            "poetry run mypy",
+            "poetry run mypy *",
+            "pdm run mypy",
+            "pdm run mypy *",
+            "pipenv run mypy",
+            "pipenv run mypy *"
+          ],
+          "exclude_command_patterns": [
+            "*mypy *.py*",
+            "*mypy* -c *",
+            "*mypy* -m *",
+            "*mypy* --module*",
+            "*mypy* -h"
+          ],
+          "project_files": [
+            "pyproject.toml",
+            "pytest.ini",
+            "tox.ini",
+            "setup.cfg",
+            "setup.py",
+            "mypy.ini",
+            ".mypy.ini"
+          ]
+        },
+        "within_turns": 10
+      },
+      "if_ignored": {
+        "refuse": "The current Python code has no passing type check. Run `mypy` on the project, not on single files, with the project's own runner if it has one (for example `uv run mypy .`), without a pipe, and fix what your changes broke."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "python",
+        "mypy",
+        "verification"
+      ]
+    }
+  ]
+}

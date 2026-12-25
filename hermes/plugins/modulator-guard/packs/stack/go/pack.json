@@ -1,0 +1,100 @@
+{
+  "schema_version": "pathguided-modulator-rule-pack/v2",
+  "pack_id": "pathguided-stack-go",
+  "layer": "stack",
+  "version": "1.1.0",
+  "owner": "pathguided",
+  "digest": "sha256:803f424d1f68561303d5b2885ca895b486d1c53f6a1b4a465b03eba7725dcb4b",
+  "description": "Conservative stack pack for Go modules.",
+  "rules": [
+    {
+      "id": "go-check-before-finish",
+      "pack": "stack",
+      "description": "Require a passing Go test, vet or build run over all packages on the current code after a Go edit.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "detector": "files_edited",
+        "params": {
+          "globs": [
+            "**/*.go",
+            "**/go.mod",
+            "**/go.work"
+          ],
+          "exclude_globs": [
+            "**/vendor/**"
+          ]
+        }
+      },
+      "do": {
+        "tell": "Go code or a module file changed. Before finishing, run `go test ./...`, or `go vet ./...` if the tests cannot run here."
+      },
+      "expect": {
+        "detector": "command_passed_for_head",
+        "params": {
+          "command_patterns": [
+            "go test ./...",
+            "go test * ./...",
+            "go test ./... *",
+            "go test * ./... *",
+            "go vet ./...",
+            "go vet * ./...",
+            "go vet ./... *",
+            "go vet * ./... *",
+            "go build ./...",
+            "go build * ./...",
+            "go build ./... *",
+            "go build * ./... *",
+            "make test"
+          ],
+          "exclude_command_patterns": [
+            "* -n *",
+            "* -h"
+          ],
+          "project_files": [
+            "go.mod"
+          ]
+        },
+        "within_turns": 10
+      },
+      "if_ignored": {
+        "refuse": "The current Go code has no passing check. In the folder with `go.mod`, run `go test ./...`, or `go vet ./...` if the tests cannot run here. Check all packages, without a pipe, and fix what your changes broke."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "go",
+        "verification"
+      ]
+    },
+    {
+      "id": "go-generate",
+      "pack": "stack",
+      "description": "Find the source of generated Go code before changing it.",
+      "when": {
+        "event": "tool_result",
+        "role": "build",
+        "tool": [
+          "read",
+          "edit",
+          "write"
+        ],
+        "detector": "stack_signal",
+        "params": {
+          "signal": "go-generate"
+        }
+      },
+      "do": {
+        "tell": "This Go file is generated. Trace the generator and its inputs before editing. Change the source of truth, leave unrelated edits intact and regenerate only if the project permits it. Otherwise hand off the generation step."
+      },
+      "limit": {
+        "per_session": 1
+      },
+      "tags": [
+        "go",
+        "guidance"
+      ]
+    }
+  ]
+}
